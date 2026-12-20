@@ -1,8 +1,8 @@
 # picix-assistant：jav.picix.us 每日任务自动化（Docker + FastAPI + Vue3）
 
 ## 目录地图
-- `backend/app/`：FastAPI 后端（五阶段任务流水线、商城、TG 推送、调度），有局部 `AGENTS.md`
-- `frontend/src/`：Vue3 前端（仪表盘分区式），有局部 `AGENTS.md`
+- `backend/`（源码在 `backend/app/`）：FastAPI 后端（五阶段任务流水线、商城、TG 推送、调度），局部规则见 `backend/AGENTS.md`
+- `frontend/`（源码在 `frontend/src/`）：Vue3 前端（仪表盘分区式），局部规则见 `frontend/AGENTS.md`
 - `docker/`：entrypoint、部署与终验脚本；`cloakbrowser-*.tgz` 为本地种子/备份，严禁入库
 - `.smoke/`：前端 DOM 断言脚本与基准截图
 - `data/`：运行时数据（SQLite + 配置，含登录 token），已被 `.gitignore`，勿删勿提交
