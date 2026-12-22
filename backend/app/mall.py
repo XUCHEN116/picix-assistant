@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import Any
 
 from .picix.client import PicixClient, PicixError
+from .picix.transport import TransportUnknown
 from .store import Store
 
 log = logging.getLogger("picix.mall")
@@ -31,8 +32,15 @@ async def paginate_goods(client: PicixClient, session: dict[str, Any]) -> list[d
     """商品为分组结构：{groups: [{name, goods: [...]}], nextCursor}。摊平返回。"""
     items: list[dict[str, Any]] = []
     cursor: Any = None
+    seen: set[Any] = set()
     for _ in range(20):
-        resp = await client.mall_list_goods(session, after_id=cursor) if cursor is not None else await client.mall_list_goods(session)
+        resp = (
+            await client.mall_list_goods(session, after_id=cursor)
+            if cursor is not None
+            else await client.mall_list_goods(session)
+        )
+        if not isinstance(resp, dict):
+            break
         # groups 实为字典：{package: [商品...], inviteCode: [...], redeemCode: [...]}
         groups = resp.get("groups") or {}
         values = groups.values() if isinstance(groups, dict) else groups
@@ -40,37 +48,52 @@ async def paginate_goods(client: PicixClient, session: dict[str, Any]) -> list[d
             if isinstance(goods, list):
                 items.extend(g for g in goods if isinstance(g, dict))
         nxt = resp.get("nextCursor")
-        if nxt is None:
+        if nxt in (None, "", 0) or nxt in seen:
             break
+        seen.add(nxt)
         cursor = nxt
     return items
 
 
 async def paginate_packages(client: PicixClient, session: dict[str, Any]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    cursor = None
+    cursor: Any = None
+    seen: set[Any] = set()
     for _ in range(20):
         resp = await client.packages_list_mine(session, cursor=cursor)
         page = resp.get("items") if isinstance(resp, dict) else None
-        if not isinstance(page, list):
+        if not isinstance(page, list) or not page:
             break
         items.extend(page)
         nxt = resp.get("nextCursor")
-        if nxt is None:
+        if nxt in (None, "", 0) or nxt in seen:
             break
+        seen.add(nxt)
         cursor = nxt
     return items
 
 
-def _to_epoch(value: Any) -> float | None:
-    """时间值归一为 epoch 秒：兼容毫秒与 ISO 字符串；空值（永久）返回 None。"""
+def to_epoch(value: Any) -> float | None:
+    """时间值归一为 epoch 秒：兼容秒/毫秒、数字字符串与 ISO 字符串；空值返回 None。"""
     if value in (None, "", 0):
+        return None
+    if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         v = float(value)
         return v / 1000.0 if v > 1e12 else v
+    s = str(value).strip()
+    if not s:
+        return None
     try:
-        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        v = float(s)
+        if v == 0:
+            return None
+        return v / 1000.0 if v > 1e12 else v
+    except ValueError:
+        pass
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
     except ValueError:
         return None
     if dt.tzinfo is None:
@@ -78,9 +101,12 @@ def _to_epoch(value: Any) -> float | None:
     return dt.timestamp()
 
 
+_to_epoch = to_epoch
+
+
 def _expired(expired_at: Any) -> bool:
     """过期判定；空值或无法解析视为未过期。"""
-    v = _to_epoch(expired_at)
+    v = to_epoch(expired_at)
     return v is not None and v <= time.time()
 
 
@@ -113,24 +139,60 @@ def package_usable(p: dict[str, Any]) -> bool:
     return used < total
 
 
+def enrich_packages(
+    packages: list[dict[str, Any]], goods: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """补齐资源包名称（包本身无名称，按 total 匹配商品 amount 反查）。"""
+    out: list[dict[str, Any]] = []
+    for p in packages:
+        if not isinstance(p, dict):
+            continue
+        item = dict(p)
+        if not item.get("name") and not item.get("goodName"):
+            total = _int(item.get("total"))
+            matched = (
+                next(
+                    (
+                        str(g.get("name"))
+                        for g in goods
+                        if isinstance(g, dict) and _int(g.get("amount")) == total and g.get("name")
+                    ),
+                    "",
+                )
+                if total > 0
+                else ""
+            )
+            if matched:
+                item["name"] = matched
+            elif total > 0 and not (_int(item.get("unitBytes")) > 0):
+                item["name"] = f"{total} 次资源包"
+        out.append(item)
+    return out
+
+
 async def buy_good(
     store: Store,
     client: PicixClient,
     session: dict[str, Any],
     good_id: int,
+    *,
+    goods: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """购买固定商品，支付请求只发一次。返回 purchases 表记录：
     success=已支付；failed=站点明确拒绝；unknown=超时/异常，结果未知（不重试）。
     """
     good_name, price = "", None
-    try:
-        for g in await paginate_goods(client, session):
-            if int(g.get("id") or 0) == int(good_id):
-                good_name = str(g.get("name") or "")
-                price = g.get("price")
-                break
-    except PicixError:
-        pass  # 商品信息仅用于记录，拉不到不阻塞购买
+    catalog = goods
+    if catalog is None:
+        try:
+            catalog = await paginate_goods(client, session)
+        except (PicixError, TransportUnknown):
+            catalog = []  # 商品信息仅用于记录，拉不到不阻塞购买
+    for g in catalog:
+        if _int(g.get("id")) == int(good_id):
+            good_name = str(g.get("name") or "")
+            price = g.get("price")
+            break
 
     cri = secrets.token_hex(16)  # clientRequestId：站点幂等键，随请求发送并留痕
     purchase_id, _ = store.create_purchase(cri, int(good_id), good_name, price)
@@ -148,18 +210,29 @@ async def buy_good(
         status = "unknown" if e.status == 0 or e.status >= 500 else "failed"
         store.finish_purchase(purchase_id, status, error=str(e))
         log.warning("购买未完成(%s) goodId=%s: %s", status, good_id, e)
+    except asyncio.CancelledError:
+        store.finish_purchase(purchase_id, "unknown", error="请求被中断")
+        log.warning("购买被中断 goodId=%s", good_id)
+        raise
     except Exception as e:  # noqa: BLE001
         store.finish_purchase(purchase_id, "unknown", error=repr(e))
         log.warning("购买异常 goodId=%s: %r", good_id, e)
     return store.get_purchase(purchase_id) or {}
 
 
-async def _list_goods(client: PicixClient, session: dict[str, Any]) -> list[dict[str, Any]]:
-    """商品目录；拉不到不阻塞主流程（推送里资源包退化为按次数命名）。"""
+async def list_goods_safe(client: PicixClient, session: dict[str, Any]) -> list[dict[str, Any]]:
+    """商品目录；401 上抛触发会话恢复，其他异常吞掉不阻塞主流程。"""
     try:
         return await paginate_goods(client, session)
-    except PicixError:
+    except PicixError as e:
+        if e.status == 401:
+            raise
         return []
+    except TransportUnknown:
+        return []
+
+
+_list_goods = list_goods_safe
 
 
 def _package_view(p: dict[str, Any], goods: list[dict[str, Any]]) -> dict[str, Any]:
@@ -173,7 +246,7 @@ def _package_view(p: dict[str, Any], goods: list[dict[str, Any]]) -> dict[str, A
         "name": name or (f"{total} 次资源包" if total else "资源包"),
         "remaining": _remaining(p),
         "total": total,
-        "expiresAt": _to_epoch(p.get("expiredAt")),
+        "expiresAt": to_epoch(p.get("expiredAt")),
     }
 
 
@@ -202,6 +275,12 @@ async def ensure_package(
     try:
         packages = await paginate_packages(client, session)
     except PicixError as e:
+        if e.status == 401:
+            raise
+        out["action"] = "error"
+        out["error"] = f"资源包列表拉取失败: {e}"
+        return out
+    except TransportUnknown as e:
         out["action"] = "error"
         out["error"] = f"资源包列表拉取失败: {e}"
         return out
@@ -209,7 +288,7 @@ async def ensure_package(
     remaining = sum(_remaining(p) for p in usable)
     out["usable_packages"] = len(usable)
     out["remaining"] = remaining
-    goods = await _list_goods(client, session)
+    goods = await list_goods_safe(client, session)
     out["packages"] = [_package_view(p, goods) for p in usable]
     if remaining >= need:
         return out  # 够本轮用，不买
@@ -219,7 +298,7 @@ async def ensure_package(
         out["error"] = f"资源包剩余 {remaining} 次，本轮需 {need} 次"
         return out
 
-    purchase = await buy_good(store, client, session, good_id)
+    purchase = await buy_good(store, client, session, good_id, goods=goods)
     out["action"] = "bought" if purchase.get("status") == "success" else purchase.get("status")
     out["purchase"] = purchase
     out["bought_amount"] = next(

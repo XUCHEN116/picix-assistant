@@ -6,7 +6,15 @@ on:
     tags: ["v*"]
     paths-ignore:
       - "**.md"
+      - ".smoke/**"
+      - "docker/deploy.sh"
+      - "docker/final_*.sh"
+      - "backend/tests/**"
   workflow_dispatch:
+
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   REGISTRY: ghcr.io

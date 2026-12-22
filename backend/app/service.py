@@ -10,41 +10,43 @@
 每日流水线（顺序，严格五阶段）：
   ① 任务申领 → ② 资源购买（可用次数不足本轮计划才买）→
   ③ 解锁（plan_unlocks 公式决策，错误三分类）→ ④ 回读（进度+积分+最低消费）→
-  ⑤ 消息推送（TG 保存的消息；skipped 不推）。
+  ⑤ 消息推送（Bot API 唯一通道；skipped 不推）。
 
 解锁决策公式（）：
   daily = 1（每日任务当期未完成时）
   monthly = monthly_unlocks_per_day（月度任务当期未完成时，默认 1，0-5）
   total = min(daily + monthly, max_unlocks_per_run)   # cap 恒定生效
-  冲刺：月度 periodEndsAt 剩余自然日 <= 3 且缺口 > 0 且未过期
+  冲刺：月度 periodEndsAt/cycleEndAt 剩余自然日 <= 3 且缺口 > 0 且未过期
         → total = max(total, min(cap, 缺口))
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import html
 import logging
 import math
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
-from .mall import ensure_package, purchase_lock
-from .tg import TgError, bot_get_chat_id, bot_send, send_login_confirm
+from .mall import ensure_package, purchase_lock, to_epoch
 from .picix.client import PicixClient, PicixError
 from .picix.signing import new_proof_key_id
 from .picix.transport import TransportUnknown
 from .store import Store
+from .tg import TgError, bot_send, send_login_confirm
 from .version import APP_VERSION
 
 log = logging.getLogger("picix.service")
 
 TG_BOT = "vStreamingBot"
 CODE_TTL_SECONDS = 600  # 前端 V 常量同量级；过期后重新取码
-UNLOCK_TASK_PREFIXES = ("D_UL", "M_UL")
 SHANGHAI = timezone(timedelta(hours=8))
-
+_autosend_lock = asyncio.Lock()
+_SUMMARY_LIMIT = 3950
 
 
 # ---------- 登录 ----------
@@ -77,7 +79,7 @@ async def poll_login(store: Store, client: PicixClient) -> dict[str, Any]:
         return {"status": "expired"}
     try:
         resp = await client.check_login_code(pending["code"], pending["priv_pem"])
-    except PicixError as e:
+    except (PicixError, TransportUnknown) as e:
         log.warning("checkLoginCode 失败: %s", e)
         return {
             "status": "pending",
@@ -98,35 +100,48 @@ async def poll_login(store: Store, client: PicixClient) -> dict[str, Any]:
         )
         store.delete("login_pending")
         store.delete("session_invalid")  # 新会话生效，解除失效标记
+        store.delete("status_snapshot")
         log.info("登录成功 sessionId=%s…", str(session_id)[:8])
-        return {"status": "confirmed", "logged_at": store.get_session().get("logged_at")}
+        return {"status": "confirmed", "logged_at": (store.get_session() or {}).get("logged_at")}
     auto = await _tg_autosend(store, pending)
     out = {"status": "pending", "code": pending["code"], "tg_url": build_tg_url(pending["code"])}
     out.update(auto)
     return out
 
 
-def mask_token(token: str) -> str:
-    return token[:8] + "…" + token[-4:] if len(token) > 16 else "***"
-
-
 async def _tg_autosend(store: Store, pending: dict[str, Any]) -> dict[str, Any]:
     """未确认时按需自动发送 TG 确认（每个登录码只发一次；失败降级为手动链接）。"""
-    if pending.get("tg_sent") or pending.get("tg_error"):
-        return {"tg_sent": bool(pending.get("tg_sent")), "tg_error": pending.get("tg_error")}
-    if not store.get_config().get("tg_auto_login"):
-        return {}
-    try:
-        await send_login_confirm(store, pending["code"])
-    except TgError as e:
-        pending["tg_error"] = str(e)
-        store.save_login_pending(pending)
-        log.warning("TG 自动发送失败: %s", e)
-        return {"tg_error": str(e)}
-    pending["tg_sent"] = True
-    pending["tg_sent_at"] = time.time()
-    store.save_login_pending(pending)
-    return {"tg_sent": True}
+    async with _autosend_lock:
+        current = store.get_login_pending()
+        if not current or current.get("code") != pending.get("code"):
+            return {}
+        if current.get("tg_sent") or current.get("tg_error"):
+            return {"tg_sent": bool(current.get("tg_sent")), "tg_error": current.get("tg_error")}
+        if not store.get_config().get("tg_auto_login"):
+            return {}
+        try:
+            await send_login_confirm(store, current["code"])
+        except TgError as e:
+            latest = store.get_login_pending()
+            if latest and latest.get("code") == current["code"]:
+                current["tg_error"] = str(e)
+                store.save_login_pending(current)
+            log.warning("TG 自动发送失败: %s", e)
+            return {"tg_error": str(e)}
+        latest = store.get_login_pending()
+        if latest and latest.get("code") == current["code"]:
+            current["tg_sent"] = True
+            current["tg_sent_at"] = time.time()
+            store.save_login_pending(current)
+        return {"tg_sent": True}
+
+
+def _clear_relogin_pending(store: Store, code: str | None) -> None:
+    if not code:
+        return
+    cur = store.get_login_pending()
+    if cur and cur.get("from_relogin") and cur.get("code") == code:
+        store.delete("login_pending")
 
 
 async def auto_relogin(store: Store, client: PicixClient) -> bool:
@@ -146,26 +161,37 @@ async def auto_relogin(store: Store, client: PicixClient) -> bool:
     ):
         log.info("检测到用户手动登录进行中，跳过自动重登")
         return False
+    relogin_code: str | None = None
     try:
-        pending = await client.get_login_code()
-        pending["issued_at"] = time.time()
-        pending["from_relogin"] = True
-        store.put("login_pending", pending)
-        await send_login_confirm(store, pending["code"])
-        pending["tg_sent"] = True
-        pending["tg_sent_at"] = time.time()
-        store.save_login_pending(pending)
-    except (TgError, PicixError) as e:
-        log.warning("自动重新登录失败: %s", e)
-        return False
-    for _ in range(30):
-        await asyncio.sleep(3)
-        r = await poll_login(store, client)
-        if r.get("status") == "confirmed":
-            return True
-        if r.get("status") in ("expired", "none"):
+        try:
+            pending = await client.get_login_code()
+            relogin_code = str(pending["code"])
+            async with _autosend_lock:
+                pending["issued_at"] = time.time()
+                pending["from_relogin"] = True
+                store.put("login_pending", pending)
+                await send_login_confirm(store, pending["code"])
+                latest = store.get_login_pending()
+                if latest and latest.get("code") == pending["code"]:
+                    pending["tg_sent"] = True
+                    pending["tg_sent_at"] = time.time()
+                    store.save_login_pending(pending)
+        except (TgError, PicixError, TransportUnknown) as e:
+            _clear_relogin_pending(store, relogin_code)
+            log.warning("自动重新登录失败: %s", e)
             return False
-    return False
+        for _ in range(30):
+            await asyncio.sleep(3)
+            r = await poll_login(store, client)
+            if r.get("status") == "confirmed":
+                return True
+            if r.get("status") in ("expired", "none"):
+                return False
+        _clear_relogin_pending(store, relogin_code)
+        return False
+    except asyncio.CancelledError:
+        _clear_relogin_pending(store, relogin_code)
+        raise
 
 
 # ---------- 任务周期与解锁计划（）----------
@@ -181,17 +207,18 @@ def _task_done(task: dict[str, Any]) -> bool:
         return True
     try:
         prog = float(p.get("progress") or 0)
-        tgt = float(p.get("target") or 0)
+        tgt = float(p.get("target") or task.get("target") or 0)
     except (TypeError, ValueError):
         return False
     return tgt > 0 and prog >= tgt
 
 
 def _monthly_state(tasks: list[dict[str, Any]]) -> tuple[bool, int, float | None]:
-    """扫描月度任务：返回 (是否有未完成, 最大缺口, 最早到期时间戳)。"""
+    """扫描月度任务：返回 (是否有有效未完成, 3天内冲刺最大缺口, 最早冲刺到期时间戳)。"""
     need = False
-    deficit = 0
-    end: float | None = None
+    sprint_deficit = 0
+    sprint_end: float | None = None
+    now = time.time()
     for t in tasks:
         code = str(t.get("code") or "")
         if not code.startswith("M_UL"):
@@ -201,21 +228,27 @@ def _monthly_state(tasks: list[dict[str, Any]]) -> tuple[bool, int, float | None
         if not _task_claimed(t):
             # 未申领的月度任务不计需求（申领失败由流水线记错误）
             continue
-        need = True
         p = t.get("progress") or {}
+        pe = (
+            p.get("periodEndsAt")
+            or t.get("periodEndsAt")
+            or p.get("cycleEndAt")
+            or t.get("cycleEndAt")
+        )
+        v = to_epoch(pe)
+        if v is not None and v <= now:
+            continue  # 已过期月度任务不计需求与冲刺
+        need = True
         try:
-            tgt = float(p.get("target") or 0)
+            tgt = float(p.get("target") or t.get("target") or 0)
             prog = float(p.get("progress") or 0)
-            deficit = max(deficit, int(math.ceil(tgt - prog)) if tgt > 0 else 1)
+            task_deficit = max(1, int(math.ceil(tgt - prog))) if tgt > 0 else 1
         except (TypeError, ValueError):
-            deficit = max(deficit, 1)
-        pe = p.get("periodEndsAt") or t.get("periodEndsAt")
-        if isinstance(pe, (int, float)):
-            v = float(pe)
-            if v > 1e12:  # 毫秒
-                v /= 1000.0
-            end = min(end, v) if end is not None else v
-    return need, deficit, end
+            task_deficit = 1
+        if v is not None and math.ceil((v - now) / 86400) <= 3:
+            sprint_end = min(sprint_end, v) if sprint_end is not None else v
+            sprint_deficit = max(sprint_deficit, task_deficit)
+    return need, sprint_deficit, sprint_end
 
 
 def plan_unlocks(tasks: list[dict[str, Any]], cfg: dict[str, Any]) -> dict[str, Any]:
@@ -258,11 +291,22 @@ def plan_unlocks(tasks: list[dict[str, Any]], cfg: dict[str, Any]) -> dict[str, 
 
 
 def _finalize(detail: dict[str, Any], plan: dict[str, Any] | None, force: bool = False) -> str:
-    """终态归并（）。"""
+    """终态归并。仅真实产生结果/副作用（或未知结果）才计 has_action。"""
     errors = detail["errors"]
     done = int(detail.get("confirmed_unlocks") or 0)
     total = int((plan or {}).get("total") or 0)
-    has_action = bool(detail["unlocks"] or detail["accepted"] or detail.get("mall"))
+    mall_action = (
+        (detail.get("mall") or {}).get("action")
+        if isinstance(detail.get("mall"), dict)
+        else None
+    )
+    has_unknown_unlock = any(u.get("kind") == "unknown" for u in detail["unlocks"])
+    has_action = bool(
+        done > 0
+        or detail["accepted"]
+        or mall_action in ("bought", "unknown")
+        or has_unknown_unlock
+    )
     if not force and total == 0 and not has_action and not errors:
         return "skipped"
     if errors and not has_action:
@@ -274,8 +318,13 @@ def _finalize(detail: dict[str, Any], plan: dict[str, Any] | None, force: bool =
 
 # ---------- 推送（）----------
 
-def _shanghai_date() -> str:
-    return datetime.now(SHANGHAI).strftime("%Y-%m-%d")
+def _local_date(store: Store) -> str:
+    tz_name = store.get_config().get("timezone") or "Asia/Shanghai"
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        tz = SHANGHAI
+    return datetime.now(tz).strftime("%Y-%m-%d")
 
 
 async def _push(store: Store, text: str, parse_mode: str | None = None) -> bool:
@@ -289,8 +338,9 @@ async def _push(store: Store, text: str, parse_mode: str | None = None) -> bool:
 
 
 async def _notify_session_invalid(store: Store, recovered: bool) -> None:
-    """会话失效提醒：每自然日最多 1 条（claim_kv 原子占位）。"""
-    key = f"notify:session:{_shanghai_date()}"
+    """会话失效提醒：区分恢复成功/失败，各每自然日最多 1 条（claim_kv 原子占位）。"""
+    suffix = "ok" if recovered else "fail"
+    key = f"notify:session:{_local_date(store)}:{suffix}"
     if not store.claim_kv(key):
         return
     if recovered:
@@ -311,10 +361,10 @@ async def _notify_consumption(store: Store, mc: dict[str, Any] | None) -> None:
     try:
         if float(shortfall) <= 0:
             return
-        nxt_v = float(nxt)
-        if nxt_v > 1e12:  # 毫秒
-            nxt_v /= 1000.0
     except (TypeError, ValueError):
+        return
+    nxt_v = to_epoch(nxt)
+    if nxt_v is None:
         return
     days = (nxt_v - time.time()) / 86400
     if days > 3:
@@ -340,11 +390,26 @@ def _e(value: Any) -> str:
 
 
 def _num(value: Any) -> str:
-    """数值展示：去掉多余小数位；非法值原样输出。"""
+    """数值展示：非科学计数法、去掉多余小数位；非法值 HTML 转义后输出。"""
     try:
-        return f"{float(value):g}"
+        v = float(value)
+        if not math.isfinite(v):
+            return _e(value)
+        if v.is_integer():
+            return str(int(v))
+        return f"{v:.4f}".rstrip("0").rstrip(".")
     except (TypeError, ValueError):
-        return str(value)
+        return _e(value)
+
+
+def _fmt_md(ts: Any) -> str:
+    v = to_epoch(ts)
+    if v is None:
+        return ""
+    try:
+        return f"{datetime.fromtimestamp(v, SHANGHAI):%m-%d}"
+    except (OSError, OverflowError, ValueError, TypeError):
+        return ""
 
 
 def _clip(value: Any, n: int) -> str:
@@ -400,20 +465,16 @@ def _fmt_mall(mall: dict[str, Any]) -> str:
         text = f"已购「{_e(name)}」" + (f"{amount} 次" if amount else "")
         if purchase.get("price") is not None:
             text += f"（{_num(purchase['price'])} 分）"
-        if remaining is not None:
+        if remaining is not None and amount > 0:
             text += f"，现可用 {remaining + amount} 次"
         return text
-    stock = "、".join(
-        f"{_e(p.get('name'))} 剩 {p.get('remaining')}/{p.get('total')} 次"
-        + (
-            f"（{datetime.fromtimestamp(p['expiresAt'], SHANGHAI):%m-%d} 到期）"
-            if p.get("expiresAt")
-            else "（长期）"
-        )
-        for p in mall.get("packages") or []
-    )
-    if stock:
-        return stock
+    stock_parts = []
+    for p in mall.get("packages") or []:
+        md = _fmt_md(p.get("expiresAt"))
+        exp_text = f"（{md} 到期）" if md else "（长期）"
+        stock_parts.append(f"{_e(p.get('name'))} 剩 {p.get('remaining')}/{p.get('total')} 次{exp_text}")
+    if stock_parts:
+        return "、".join(stock_parts)
     if remaining is None:
         return "状态未知（列表拉取失败）"
     if remaining > 0:
@@ -441,15 +502,18 @@ def _fmt_points(points: Any, points_prev: Any) -> str:
     return text
 
 
+def _join_blocks(head: str, section_lines: list[tuple[str, list[str]]]) -> str:
+    blocks = [head]
+    for title, lines in section_lines:
+        if lines:
+            blocks.append(title + "\n" + "\n".join(lines))
+    return "\n\n".join(blocks)
+
+
 def _fmt_summary(detail: dict[str, Any], status: str, points_prev: Any = None) -> str:
-    """运行结果汇总（Telegram HTML），分段、空行隔开，同一条信息只出现一次：
+    """运行结果汇总（Telegram HTML），分段、空行隔开，同一条信息只出现一次。
 
-        标题 + 概要（计划 / 解锁成功数）
-        ⚠️ 问题      —— 有错误才出现
-        🔓 本次解锁  —— 逐部，失败只打标记，原因在「问题」
-        📊 任务与资产 —— 任务进度 / 领取 / 资源包 / 积分
-
-    skipped 不推送，不会走到这里；401 自动恢复后整轮重试，不算本轮错误。
+    超长时按行裁剪次要明细，保证不超过 Telegram 4096 字符限制且 HTML 标签闭合。
     """
     icon, label = _STATUS_LABEL.get(status, ("ℹ️", status))
     plan = detail.get("plan") or {}
@@ -458,36 +522,49 @@ def _fmt_summary(detail: dict[str, Any], status: str, points_prev: Any = None) -
     head = f"<b>{icon} Picix {_e(label)}</b>"
     if plan:
         head += f"\n└ 计划 {total}（{_e(plan.get('reason'))}）｜解锁成功 {done}/{total}"
-    blocks = [head]
 
-    problems = [_e(_clip(e, 160)) for e in detail["errors"][:5]]
+    problems = ["· " + _e(_clip(e, 160)) for e in detail["errors"][:5]]
     if status == "partial" and not detail["errors"]:
-        # 没有任何报错却没解锁够：只可能是片单里已没有可解锁的影片
-        problems.append(f"片单里没有可解锁的影片：计划 {total} 部，成功 {done} 部")
-    if problems:
-        blocks.append("<b>⚠️ 问题</b>\n" + "\n".join("· " + p for p in problems))
+        problems.append(f"· 片单里没有可解锁的影片：计划 {total} 部，成功 {done} 部")
 
     unlocks = detail["unlocks"]
-    if unlocks:
-        lines = [_fmt_unlock(u) for u in unlocks[:10]]
-        if len(unlocks) > 10:
-            lines.append(f"· …共 {len(unlocks)} 条解锁记录")
-        blocks.append("<b>🔓 本次解锁</b>\n" + "\n".join(lines))
+    unlock_lines = [_fmt_unlock(u) for u in unlocks[:10]]
+    if len(unlocks) > 10:
+        unlock_lines.append(f"· …共 {len(unlocks)} 条解锁记录")
 
-    facts = []
+    facts: list[str] = []
     progress = _fmt_progress(detail.get("tasks_snapshot") or [])
     if progress:
-        facts.append("任务：" + progress)
+        facts.append("· 任务：" + progress)
     if detail["accepted"]:
-        facts.append("领取：" + _fmt_accepted(detail))
+        facts.append("· 领取：" + _fmt_accepted(detail))
     mall = detail.get("mall")
     if isinstance(mall, dict) and mall:
-        facts.append("资源包：" + _fmt_mall(mall))
+        facts.append("· 资源包：" + _fmt_mall(mall))
     if detail.get("points") is not None:
-        facts.append("积分：" + _fmt_points(detail["points"], points_prev))
-    if facts:
-        blocks.append("<b>📊 任务与资产</b>\n" + "\n".join("· " + f for f in facts))
-    return "\n\n".join(blocks)
+        facts.append("· 积分：" + _fmt_points(detail["points"], points_prev))
+
+    sections = [
+        ("<b>⚠️ 问题</b>", problems),
+        ("<b>🔓 本次解锁</b>", unlock_lines),
+        ("<b>📊 任务与资产</b>", facts),
+    ]
+    text = _join_blocks(head, sections)
+    if len(text) <= _SUMMARY_LIMIT:
+        return text
+
+    for idx in (1, 0, 2):
+        lines = sections[idx][1]
+        while len(_join_blocks(head, sections)) > _SUMMARY_LIMIT and len(lines) > 1:
+            lines.pop()
+        if lines and len(_join_blocks(head, sections)) > _SUMMARY_LIMIT:
+            lines[-1] = "· …（内容过长已略）"
+        elif len(lines) >= 1 and len(_join_blocks(head, sections)) <= _SUMMARY_LIMIT:
+            break
+    text = _join_blocks(head, sections)
+    if len(text) > _SUMMARY_LIMIT:
+        text = head[:_SUMMARY_LIMIT]
+    return text
 
 
 async def send_notify_test(store: Store) -> dict[str, Any]:
@@ -525,7 +602,7 @@ async def run_daily(
     """执行一次每日流程，返回 detail 结构供 runs 表与 UI 展示。
 
     401 恢复语义：恢复成功后整轮重试一次（auth_budget 控制，最多一次）；
-    恢复失败则本轮 failed 并推送会话提醒。
+    恢复失败则本轮按已产生进度归并终态并推送提醒。
     """
     cfg = store.get_config()
     run_id = store.start_run(trigger)
@@ -548,69 +625,199 @@ async def run_daily(
     status = "failed"
     auth_budget = 1  # 每轮 401 恢复预算：恢复后整轮重试一次
     try:
-        for _attempt in range(2):
-            session = store.get_session()
-            if not session:
-                detail["errors"].append("会话丢失，终止本轮")
-                break
-            err_mark = len(detail["errors"])
+        try:
+            for _attempt in range(2):
+                session = store.get_session()
+                if not session:
+                    detail["errors"].append("会话丢失，终止本轮")
+                    break
+                err_mark = len(detail["errors"])
+                try:
+                    plan, status = await _pipeline(store, client, session, cfg, detail, force)
+                    break
+                except PicixError as e:
+                    if e.status == 401:
+                        if auth_budget > 0:
+                            auth_budget -= 1
+                            before_recover_err_len = len(detail["errors"])
+                            if await _handle_auth_failure(store, client, detail):
+                                detail["steps"].append("会话已恢复，整轮重试")
+                                detail["unlocks"] = [
+                                    u for u in detail["unlocks"] if u.get("ok") or u.get("kind") == "unknown"
+                                ]
+                                detail["errors"][err_mark:before_recover_err_len] = [
+                                    m
+                                    for m in detail["errors"][err_mark:before_recover_err_len]
+                                    if "结果未知" in m
+                                ]
+                                continue
+                            raise  # 恢复失败，保留此前报错与解锁记录
+                        detail["errors"].append("会话恢复后重试仍 401，请手动登录")
+                        raise
+                    detail["errors"].append(f"API 错误: {e}")
+                    raise
+        except PicixError:
+            pass
+        except TransportUnknown as e:
+            detail["errors"].append(f"传输未知错误: {e}")
+        except Exception as e:  # noqa: BLE001 — 单次运行失败要完整记录，不让调度器静默
+            detail["errors"].append(f"意外错误: {e!r}")
+
+        if plan is not None:
+            detail["plan"] = plan
+        detail["confirmed_unlocks"] = sum(1 for u in detail["unlocks"] if u.get("ok"))
+        status = _finalize(detail, detail.get("plan"), force)
+        detail["status"] = status
+
+        if status != "skipped":
             try:
-                plan, status = await _pipeline(store, client, session, cfg, detail, force)
+                prev_points = next(
+                    (
+                        r["detail"].get("points")
+                        for r in store.list_runs(limit=10)
+                        if r.get("id") != run_id
+                        and isinstance(r.get("detail"), dict)
+                        and r["detail"].get("points") is not None
+                    ),
+                    None,
+                )
+                text = _fmt_summary(detail, status, prev_points)
+                eff_plan = detail.get("plan")
+                if isinstance(eff_plan, dict) and eff_plan.get("sprint"):
+                    text = "🚀【冲刺】" + text
+                if await _push(store, text, "HTML"):
+                    detail["notified"] = True
+                await _notify_consumption(store, detail.get("minimum_consumption"))
+            except Exception as e:  # noqa: BLE001 — 推送阶段故障不得阻塞 finish_run
+                log.warning("推送阶段异常: %r", e)
+
+        store.finish_run(run_id, status, detail)
+        log.info(
+            "运行结束 status=%s unlocks=%d errors=%d",
+            status,
+            detail["confirmed_unlocks"],
+            len(detail["errors"]),
+        )
+        return detail
+    except asyncio.CancelledError:
+        if plan is not None:
+            detail["plan"] = plan
+        if "任务被中断" not in detail["errors"]:
+            detail["errors"].append("任务被中断")
+        detail["confirmed_unlocks"] = sum(1 for u in detail["unlocks"] if u.get("ok"))
+        status = _finalize(detail, detail.get("plan"), force)
+        detail["status"] = status
+        store.finish_run(run_id, status, detail)
+        raise
+
+
+async def _run_unlocks(
+    client: PicixClient,
+    session: dict[str, Any],
+    cfg: dict[str, Any],
+    detail: dict[str, Any],
+    plan: dict[str, Any],
+) -> None:
+    """阶段 ③：按片单顺序解锁影片（单部失败跳过下一个；未知结果连续 2 次熔断）。"""
+    total = int(plan["total"])
+    detail["steps"].append(f"解锁计划 {total}（{plan['reason']}），上限 {plan['cap']}")
+    done = sum(1 for u in detail["unlocks"] if u.get("ok"))
+    attempted_ids: set[int] = set()
+    for u in detail["unlocks"]:
+        if u.get("movieId") is not None:
+            try:
+                attempted_ids.add(int(u["movieId"]))
+            except (TypeError, ValueError):
+                pass
+    unknown_streak = 0
+    if total <= 0:
+        return
+    if not cfg["unlock_list_ids"]:
+        detail["errors"].append("未配置解锁片单（unlock_list_ids），无法解锁")
+        return
+
+    for list_id in cfg["unlock_list_ids"]:
+        if done >= total or unknown_streak >= 2:
+            break
+        try:
+            ml = await client.get_movie_list(session, int(list_id))
+        except (PicixError, TransportUnknown) as e:
+            if isinstance(e, PicixError) and e.status == 401:
+                raise
+            detail["errors"].append(f"片单 {list_id} 拉取失败: {e}")
+            continue
+        movies = (
+            ml.get("list")
+            if isinstance(ml, dict) and isinstance(ml.get("list"), list)
+            else []
+        )
+        for m in movies:
+            if done >= total or unknown_streak >= 2:
                 break
+            if not isinstance(m, dict) or m.get("isUnlock"):
+                continue
+            movie_id = m.get("id") or m.get("movieId")
+            title = str(m.get("title") or "")
+            if not movie_id:
+                continue
+            try:
+                mid = int(movie_id)
+            except (TypeError, ValueError):
+                continue
+            if mid in attempted_ids:
+                continue
+            link_id = int(m.get("movieListLinkId") or 0)
+            if not link_id:
+                detail["steps"].append(f"影片 {mid} 缺少 movieListLinkId，跳过")
+                continue
+            attempted_ids.add(mid)
+            try:
+                await client.unlock_movie(session, mid, link_id)
+                done += 1
+                unknown_streak = 0
+                detail["unlocks"].append(
+                    {
+                        "movieId": mid,
+                        "title": title,
+                        "listId": list_id,
+                        "movieListLinkId": link_id,
+                        "ok": True,
+                    }
+                )
+                log.info("解锁成功 movieId=%s listId=%s linkId=%s", mid, list_id, link_id)
             except PicixError as e:
                 if e.status == 401:
-                    if auth_budget > 0:
-                        auth_budget -= 1
-                        # 整轮重试：本次失败尝试里记下的错误已被重试取代
-                        del detail["errors"][err_mark:]
-                        if await _handle_auth_failure(store, client, detail):
-                            detail["steps"].append("会话已恢复，整轮重试")
-                            continue
-                        raise  # 恢复失败，原因已由 _handle_auth_failure 记下
-                    detail["errors"].append("会话恢复后重试仍 401，请手动登录")
                     raise
-                detail["errors"].append(f"API 错误: {e}")
-                raise
-    except PicixError:
-        status = "failed"  # PicixError 的原因已在上面记入 errors
-    except TransportUnknown as e:
-        detail["errors"].append(f"传输未知错误: {e}")
-        status = "failed"
-    except Exception as e:  # noqa: BLE001 — 单次运行失败要完整记录，不让调度器静默
-        detail["errors"].append(f"意外错误: {e!r}")
-        status = "failed"
-
-    detail["plan"] = plan
-    detail["status"] = status
-
-    # ⑤ 推送（skipped 不推；force 时即便 skipped 判定也推）
-    if status != "skipped":
-        # 积分环比：取上一条带积分的运行（手动/定时都算；skipped 没有积分）
-        prev_points = next(
-            (
-                r["detail"].get("points")
-                for r in store.list_runs(limit=10)
-                if r.get("id") != run_id
-                and isinstance(r.get("detail"), dict)
-                and r["detail"].get("points") is not None
-            ),
-            None,
-        )
-        text = _fmt_summary(detail, status, prev_points)
-        if plan and plan.get("sprint"):
-            text = "🚀【冲刺】" + text
-        if await _push(store, text, "HTML"):
-            detail["notified"] = True
-        await _notify_consumption(store, detail.get("minimum_consumption"))
-
-    store.finish_run(run_id, status, detail)
-    log.info(
-        "运行结束 status=%s unlocks=%d errors=%d",
-        status,
-        len(detail["unlocks"]),
-        len(detail["errors"]),
-    )
-    return detail
+                detail["unlocks"].append(
+                    {
+                        "movieId": mid,
+                        "title": title,
+                        "listId": list_id,
+                        "movieListLinkId": link_id,
+                        "ok": False,
+                        "kind": "business",
+                        "error": str(e),
+                    }
+                )
+                detail["errors"].append(f"解锁《{_clip(title, 30) or mid}》（#{mid}）失败：{e}")
+            except TransportUnknown as e:
+                unknown_streak += 1
+                detail["unlocks"].append(
+                    {
+                        "movieId": mid,
+                        "title": title,
+                        "listId": list_id,
+                        "movieListLinkId": link_id,
+                        "ok": False,
+                        "kind": "unknown",
+                        "error": str(e),
+                    }
+                )
+                detail["errors"].append(f"解锁《{_clip(title, 30) or mid}》（#{mid}）结果未知：{e}")
+        if unknown_streak >= 2:
+            detail["steps"].append("连续 2 次未知结果，终止本轮解锁")
+    if done < total:
+        detail["steps"].append(f"解锁完成 {done}/{total}")
 
 
 async def _pipeline(
@@ -622,7 +829,6 @@ async def _pipeline(
     force: bool,
 ) -> tuple[dict[str, Any] | None, str]:
     """五阶段流水线主体。返回 (plan, status)。抛 401 PicixError 由上层恢复重试。"""
-    # ① 任务申领
     tasks = await _collect_tasks_async(client, session)
     detail["steps"].append(f"任务列表共 {len(tasks)} 项")
     accept_codes = set(cfg.get("accept_task_codes") or [])
@@ -642,18 +848,23 @@ async def _pipeline(
                 log.info("领取任务 %s", code)
             except PicixError as e:
                 if e.status == 401:
-                    raise  # 会话失效交给上层统一恢复，不就地记错
+                    raise
                 detail["errors"].append(f"领取 {code} 失败: {e}")
     if detail["accepted"]:
         tasks = await _collect_tasks_async(client, session)
 
-    # 解锁计划要在购买前算出：资源包按本轮计划数补足（见 mall.ensure_package）
-    plan = detail.get("plan") or plan_unlocks(tasks, cfg)  # 整轮重试沿用首次计划
+    plan = detail.get("plan") or plan_unlocks(tasks, cfg)
     detail["plan"] = plan
-    need = int(plan["total"]) if cfg["unlock_list_ids"] else 0
-    # ② 资源购买：可用次数不足本轮计划才买；买没买成以资源包列表为准，不对账（见 mall.buy_good）
-    if cfg["mall_enabled"]:
-        async with purchase_lock:  # 与手动 /api/mall/buy 互斥，「查包 → 购买」不被打断
+    already_done = sum(1 for u in detail["unlocks"] if u.get("ok"))
+    need = max(0, int(plan["total"]) - already_done) if cfg["unlock_list_ids"] else 0
+
+    should_check_mall = (
+        cfg["mall_enabled"]
+        and (force or int(plan["total"]) > 0 or bool(detail["accepted"]))
+        and (detail.get("mall") or {}).get("action") not in ("bought", "unknown")
+    )
+    if should_check_mall:
+        async with purchase_lock:
             mall_result = await ensure_package(
                 store, client, session, int(cfg["mall_good_id"]), need=need
             )
@@ -664,7 +875,6 @@ async def _pipeline(
         )
         action = mall_result.get("action")
         if action in _MALL_NOT_BOUGHT:
-            # 没买成而本轮次数不够：解锁会退回按积分扣费，计入错误让状态变 partial、推送里可见
             purchase = mall_result.get("purchase") or {}
             reason = purchase.get("error") or mall_result.get("error") or "原因未知"
             hint = "；请到站点核对订单" if action == "unknown" else ""
@@ -672,104 +882,13 @@ async def _pipeline(
                 f"资源包购买未完成（{_MALL_NOT_BOUGHT[action]}）：{reason} → 不足部分走积分解锁{hint}"
             )
 
-    # ③ 解锁（公式决策 + 错误三分类）
-    total = int(plan["total"])
-    detail["steps"].append(
-        f"解锁计划 {total}（{plan['reason']}），上限 {plan['cap']}"
-    )
-    done = sum(1 for u in detail["unlocks"] if u.get("ok"))  # 整轮重试时接续本 run 已解锁的
-    unknown_streak = 0
-    if total > 0:
-        if not cfg["unlock_list_ids"]:
-            detail["errors"].append("未配置解锁片单（unlock_list_ids），无法解锁")
-        else:
-            for list_id in cfg["unlock_list_ids"]:
-                if done >= total or unknown_streak >= 2:
-                    break
-                try:
-                    ml = await client.get_movie_list(session, int(list_id))
-                except PicixError as e:
-                    if e.status == 401:
-                        raise  # 同上：401 交给上层恢复
-                    detail["errors"].append(f"片单 {list_id} 拉取失败: {e}")
-                    continue
-                movies = (
-                    ml.get("list")
-                    if isinstance(ml, dict) and isinstance(ml.get("list"), list)
-                    else []
-                )
-                for m in movies:
-                    if done >= total or unknown_streak >= 2:
-                        break
-                    if not isinstance(m, dict) or m.get("isUnlock"):
-                        continue
-                    movie_id = m.get("id") or m.get("movieId")
-                    title = str(m.get("title") or "")
-                    if not movie_id:
-                        continue
-                    link_id = int(m.get("movieListLinkId") or 0)
-                    if not link_id:
-                        # movieListLinkId 缺失时按 DIRECT 处理，不计入片单任务——跳过
-                        detail["steps"].append(f"影片 {movie_id} 缺少 movieListLinkId，跳过")
-                        continue
-                    try:
-                        await client.unlock_movie(session, int(movie_id), link_id)
-                        done += 1
-                        unknown_streak = 0
-                        detail["unlocks"].append(
-                            {
-                                "movieId": movie_id,
-                                "title": title,
-                                "listId": list_id,
-                                "movieListLinkId": link_id,
-                                "ok": True,
-                            }
-                        )
-                        log.info(
-                            "解锁成功 movieId=%s listId=%s linkId=%s",
-                            movie_id,
-                            list_id,
-                            link_id,
-                        )
-                    except PicixError as e:
-                        if e.status == 401:
-                            raise  # 同上：401 交给上层恢复
-                        # 明确业务拒绝（冷却/积分/权限/片单限制）→ 跳过该影片继续
-                        detail["unlocks"].append(
-                            {
-                                "movieId": movie_id,
-                                "title": title,
-                                "listId": list_id,
-                                "movieListLinkId": link_id,
-                                "ok": False,
-                                "kind": "business",
-                                "error": str(e),
-                            }
-                        )
-                        detail["errors"].append(f"解锁《{_clip(title, 30) or movie_id}》（#{movie_id}）失败：{e}")
-                    except TransportUnknown as e:
-                        # 未知结果：服务端可能已受理，不当失败处理，不计 done 不重放
-                        unknown_streak += 1
-                        detail["unlocks"].append(
-                            {
-                                "movieId": movie_id,
-                                "title": title,
-                                "listId": list_id,
-                                "movieListLinkId": link_id,
-                                "ok": False,
-                                "kind": "unknown",
-                                "error": str(e),
-                            }
-                        )
-                        detail["errors"].append(f"解锁《{_clip(title, 30) or movie_id}》（#{movie_id}）结果未知：{e}")
-                if unknown_streak >= 2:
-                    detail["steps"].append("连续 2 次未知结果，终止本轮解锁")
-            if done < total:
-                detail["steps"].append(f"解锁完成 {done}/{total}")
+    await _run_unlocks(client, session, cfg, detail, plan)
 
-    # ④ 回读（进度 + 积分 + 最低消费）
     try:
-        tasks_after = await _collect_tasks_async(client, session)
+        tasks_after, uc = await asyncio.gather(
+            _collect_tasks_async(client, session),
+            client.load_user_config(session),
+        )
         detail["tasks_snapshot"] = [
             {
                 "code": t.get("code"),
@@ -785,13 +904,14 @@ async def _pipeline(
             }
             for t in tasks_after
         ]
-        uc = await client.load_user_config(session)
         if isinstance(uc, dict):
             detail["points"] = uc.get("points") if "points" in uc else uc.get("pointBalance")
             mc = uc.get("minimumConsumption") or uc.get("minimum_consumption") or {}
             if isinstance(mc, dict) and mc:
                 detail["minimum_consumption"] = mc
-    except PicixError as e:
+    except (PicixError, TransportUnknown) as e:
+        if isinstance(e, PicixError) and e.status == 401:
+            store.put("session_invalid", time.time())
         detail["errors"].append(f"快照失败: {e}")
 
     detail["confirmed_unlocks"] = sum(1 for u in detail["unlocks"] if u.get("ok"))
@@ -802,21 +922,91 @@ async def _pipeline(
 async def _collect_tasks_async(client: PicixClient, session: dict[str, Any]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     cursor = 0
+    seen: set[int] = {0}
     for _ in range(20):
         resp = await client.tasks_list(session, after_id=cursor)
         page_items = resp.get("items") if isinstance(resp, dict) else None
-        if not isinstance(page_items, list):
+        if not isinstance(page_items, list) or not page_items:
             break
         items.extend(page_items)
         next_cursor = resp.get("nextCursor")
-        if next_cursor is None:
+        if next_cursor in (None, ""):
             break
         try:
-            cursor = int(next_cursor)
+            nxt = int(next_cursor)
         except (TypeError, ValueError):
             log.warning("任务游标非整数，停止分页: %r", next_cursor)
             break
+        if nxt in seen:
+            break
+        seen.add(nxt)
+        cursor = nxt
     return items
+
+
+def build_status_response(store: Store, remote_data: dict[str, Any] | None) -> dict[str, Any]:
+    """在缓存/实时远端快照上叠加最新本地 SQLite 状态字段。"""
+    session = store.get_session()
+    out: dict[str, Any] = {"logged_in": bool(session), "version": APP_VERSION}
+    if session:
+        out["logged_at"] = session.get("logged_at")
+        out["session_invalid"] = bool(store.get("session_invalid"))
+        if isinstance(remote_data, dict):
+            for key in ("tasks", "user_config", "minimum_consumption", "api_error"):
+                if key in remote_data:
+                    out[key] = remote_data[key]
+    out["last_runs"] = store.list_runs(limit=10)
+    return out
+
+
+def _same_session(store: Store, session: dict[str, Any]) -> bool:
+    cur = store.get_session()
+    if not isinstance(cur, dict):
+        return False
+    return (
+        cur.get("session_id") == session.get("session_id")
+        and cur.get("token") == session.get("token")
+    )
+
+
+async def fetch_status_remote(
+    store: Store, client: PicixClient, session: dict[str, Any]
+) -> dict[str, Any]:
+    """并发拉取远端任务与用户配置，并在成功时持久化冷启动快照。"""
+    remote: dict[str, Any] = {}
+    tasks_task = asyncio.create_task(_collect_tasks_async(client, session))
+    uc_task = asyncio.create_task(client.load_user_config(session))
+    try:
+        tasks, uc = await asyncio.gather(tasks_task, uc_task)
+    except (PicixError, TransportUnknown) as e:
+        for t in (tasks_task, uc_task):
+            if not t.done():
+                t.cancel()
+        with contextlib.suppress(BaseException):
+            await asyncio.gather(tasks_task, uc_task, return_exceptions=True)
+        err = str(e)
+        if isinstance(e, PicixError) and e.status == 401:
+            if _same_session(store, session):
+                store.put("session_invalid", time.time())
+            err += "（会话失效，待自动恢复或手动登录）"
+        remote["api_error"] = err
+        return remote
+
+    remote["tasks"] = tasks
+    remote["user_config"] = uc if isinstance(uc, dict) else {}
+    mc = (
+        uc.get("minimumConsumption") or uc.get("minimum_consumption") or {}
+        if isinstance(uc, dict)
+        else {}
+    )
+    if isinstance(mc, dict) and mc:
+        remote["minimum_consumption"] = mc
+    if _same_session(store, session):
+        store.delete("session_invalid")
+        snap = dict(remote)
+        snap["cached_at"] = time.time()
+        store.put("status_snapshot", snap)
+    return remote
 
 
 async def fetch_status(store: Store, client: PicixClient) -> dict[str, Any]:
@@ -825,27 +1015,5 @@ async def fetch_status(store: Store, client: PicixClient) -> dict[str, Any]:
     401 不再清除会话（保留旧凭据供恢复/人工核对），只标记 session_invalid。
     """
     session = store.get_session()
-    out: dict[str, Any] = {"logged_in": bool(session), "version": APP_VERSION}
-    if session:
-        out["logged_at"] = session.get("logged_at")
-        out["session_invalid"] = bool(store.get("session_invalid"))
-    try:
-        if session:
-            out["tasks"] = await _collect_tasks_async(client, session)
-            uc = await client.load_user_config(session)
-            out["user_config"] = uc if isinstance(uc, dict) else {}
-            mc = (
-                uc.get("minimumConsumption") or uc.get("minimum_consumption") or {}
-                if isinstance(uc, dict)
-                else {}
-            )
-            if isinstance(mc, dict) and mc:
-                out["minimum_consumption"] = mc
-    except PicixError as e:
-        out["api_error"] = str(e)
-        if e.status == 401:
-            store.put("session_invalid", time.time())
-            out["session_invalid"] = True
-            out["api_error"] += "（会话失效，待自动恢复或手动登录）"
-    out["last_runs"] = store.list_runs(limit=10)
-    return out
+    remote = await fetch_status_remote(store, client, session) if session else None
+    return build_status_response(store, remote)

@@ -3,7 +3,7 @@
 FROM node:22-alpine AS fe
 WORKDIR /fe
 COPY frontend/package*.json ./
-RUN npm install --no-fund --no-audit
+RUN npm ci --no-fund --no-audit
 COPY frontend/ ./
 RUN npm run build
 
@@ -40,7 +40,10 @@ COPY docker/picix-entrypoint.sh /usr/local/bin/picix-entrypoint.sh
 RUN chmod +x /usr/local/bin/picix-entrypoint.sh
 COPY backend/ /app/backend/
 COPY --from=fe /fe/dist /app/static
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
+    CMD python -c "import os, urllib.request; p = os.getenv('PORT', '8000'); urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f'http://127.0.0.1:{p}/api/config', timeout=3).read()" || exit 1
+
 ENTRYPOINT ["/usr/local/bin/picix-entrypoint.sh"]
 
 VOLUME /data
-

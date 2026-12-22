@@ -28,7 +28,9 @@ getLoginCode 不需要签名；checkLoginCode 用 login kind；
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
+import json
 import os
 import time
 from typing import Any
@@ -56,6 +58,11 @@ def sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+@functools.lru_cache(maxsize=32)
+def _cred_sha256(credential: str) -> str:
+    return sha256_hex(credential)
+
+
 def new_private_key() -> ec.EllipticCurvePrivateKey:
     return ec.generate_private_key(ec.SECP256R1())
 
@@ -68,6 +75,7 @@ def private_key_pem(key: ec.EllipticCurvePrivateKey) -> str:
     ).decode("ascii")
 
 
+@functools.lru_cache(maxsize=16)
 def load_private_key_pem(pem: str) -> ec.EllipticCurvePrivateKey:
     return serialization.load_pem_private_key(pem.encode("ascii"), password=None)
 
@@ -102,7 +110,7 @@ def sign_request(
     message = "\n".join(
         [
             VERSIONS[kind],
-            sha256_hex(credential),
+            _cred_sha256(credential),
             method.upper(),
             request_target,
             sha256_hex(body) if body else EMPTY_SHA256,
@@ -124,6 +132,4 @@ def sign_request(
 
 def compact_json(obj: Any) -> str:
     """与 axios JSON.stringify 一致的紧凑序列化。"""
-    import json
-
     return json.dumps(obj, separators=(",", ":"), ensure_ascii=False)

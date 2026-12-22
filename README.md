@@ -5,11 +5,11 @@ Picix（jav.picix.us）每日任务自动化助手：独立 Docker 应用，Web 
 ## 功能
 
 - **登录管理**：一键生成登录码与 `t.me` 深链，浏览器里点一次 Telegram 确认即完成登录（ECDSA P-256 请求签名，密钥与 token 全程本地存储）；401 自动恢复（Telethon 自动发确认码）
-- **每日任务**：定时执行五阶段流水线——任务申领 → 资源购买 → 解锁 → 回读 → Telegram 推送；`keepalive`/`daily` 任务模板（仅前端预填配置）
+- **每日任务**：定时执行五阶段流水线——任务申领 → 资源购买 → 解锁 → 回读 → Telegram Bot 推送；`keepalive`/`daily` 任务模板（仅前端预填配置）
 - **解锁策略**：公式化决策 `min(每日1 + 月度节奏X, 单次上限)`，全部完成则跳过；月度截止前 ≤3 天自动冲刺补解；单部失败跳过继续下一部（不消耗额度）
 - **商城自动化**：可用资源包次数不够本轮解锁计划时自动购买固定商品；支付只发一次，买没买成以下一轮的资源包列表为准（不对账、不重试），购买记录可追溯
 - **状态看板**：仪表盘分区式 UI（吸顶导航 + 仪表头条 + 任务/资源包双列 + 最低消费横条 + 今日运行）；配置页 7 分区锚点导航 + 吸底保存
-- **消息通知**：Telegram 保存的消息（复用扫码连接的 Telethon 会话，零配置）；运行结果、会话失效、消费临界（每结算周期 1 条）、购买结果、冲刺提醒，全部带去重
+- **消息通知**：Telegram Bot API（唯一推送通道，配置 `bot_token` + `bot_chat_id`）；运行结果、会话失效、消费临界（每结算周期 1 条）、购买结果、冲刺提醒，全部带去重；用户 Telethon 会话仅用于登录自动确认
 - **代理**：支持 http/socks5 代理（站点连通性测试按钮）
 
 ## CF 反爬与 CloakBrowser
@@ -20,8 +20,7 @@ Picix（jav.picix.us）每日任务自动化助手：独立 Docker 应用，Web 
 
 - Chromium 二进制**不打进镜像**：首次启动由 `docker/picix-entrypoint.sh` 就绪到命名卷
   `cloakbrowser_cache`（映射 `/opt/cloakbrowser`），升级/重建镜像不重新下载。就绪策略三级：
-  卷缓存命中 → 种子包解包 → 在线下载回退（`CB_DOWNLOAD_URL` 单一指定源，缺省按镜像链
-  `CB_MIRROR_PREFIXES` 依次尝试，GitHub Releases 兜底）。
+  卷缓存命中 → 种子包解包（原子落位）→ 在线下载回退（**GitHub Releases 优先**，自动识别 `x64`/`arm64`；`CB_MIRROR_PREFIXES` 镜像链兜底；`CB_DOWNLOAD_URL` 单一覆盖）。支持 `CB_SEED_SHA256` 校验，未指定时自动尝试拉取官方 `SHA256SUMS`。
 - 种子包默认**不挂载**（compose 保持干净）。仅离线首次部署时临时加一行挂载：
 
   ```yaml
@@ -46,21 +45,42 @@ Picix（jav.picix.us）每日任务自动化助手：独立 Docker 应用，Web 
 # 前置（WSL 无 systemd，重启后需手动拉起 dockerd）
 wsl -u root -e sh -c "nohup dockerd > /tmp/dockerd.log 2>&1 &"
 
-# 一键部署（构建 → 启动 → 终验 ALL PASS）
+# 一键部署（构建 → 启动 → 等待就绪 → 终验 ALL PASS）
 wsl -u root -e sh -c "sh /mnt/d/work/project/person/picix-assistant/docker/deploy.sh"
 ```
 
 ### 从远程镜像部署（无需克隆代码/本地构建）
 
 ```bash
-# compose 已参数化镜像名，docker/login 后：
+# compose 已参数化镜像名：
 echo "$GITHUB_PAT" | docker login ghcr.io -u wuyaos --password-stdin   # 私有包需要；包转公开可跳过
-docker pull ghcr.io/wuyaos/picix-assistant:1.2.1
-PICIX_IMAGE=ghcr.io/wuyaos/picix-assistant:1.2.1 docker compose up -d --no-build
+docker pull ghcr.io/wuyaos/picix-assistant:1.3.0
+PICIX_IMAGE=ghcr.io/wuyaos/picix-assistant:1.3.0 docker compose up -d --no-build
 ```
 
-首次启动自动就绪 Chromium（约 1-2 分钟，之后秒级）：卷内缓存 → 种子包 `/tmp/cb.tar.gz` → 在线下载（GitHub Releases 直下免费包约 217MB，无需 license；代理自动复用 `HTTPS_PROXY`，缺省用 `PICIX_PROXY`）。数据在 `./data`，升级仅换镜像 tag。
-镜像约 0.67GB（Chromium 已移到持久卷，不再打进镜像）：`frontend` 多阶段构建（node:22-alpine → python:3.12-slim）；apt 层已清 lists。体积构成：Python 依赖 ~208MB、apt 运行库 ~350MB、基础镜像 ~80MB。Chromium 存于命名卷 `cloakbrowser_cache`（`docker volume ls` 可见），升级镜像/`up -d` 不会重新下载；仅当卷被删且无种子包时才走在线下载——默认按 GitHub → ghfast.top → ghproxy.net → gh.llkk.cc 顺序各试两轮（`CB_MIRROR_PREFIXES` 逗号分隔自定义镜像前缀，`CB_DOWNLOAD_URL` 只试单一指定地址）。
+### iStoreOS / 国内弱网离线镜像更新
+
+当目标机器拉取 GHCR 或镜像站过慢/超时时，改走本机离线传输（先确认新镜像已就绪再重建容器，避免长停机）：
+
+```bash
+# 1. 本机 WSL 拉取并打包
+docker pull ghcr.io/wuyaos/picix-assistant:1.3.0
+docker save ghcr.io/wuyaos/picix-assistant:1.3.0 | gzip > /tmp/picix-assistant_1.3.0.tar.gz
+sha256sum /tmp/picix-assistant_1.3.0.tar.gz
+
+# 2. 上传到目标机（如 /tmp/），核对两端 sha256 一致后载入并打上 compose 引用的标签
+sha256sum /tmp/picix-assistant_1.3.0.tar.gz
+docker load -i /tmp/picix-assistant_1.3.0.tar.gz
+docker tag ghcr.io/wuyaos/picix-assistant:1.3.0 <compose 引用的镜像名:标签>
+
+# 3. 仅重建容器并验证，最后清理 /tmp 临时包
+docker compose up -d --no-build
+curl -sS http://localhost:<端口>/api/status | head -c 300
+rm -f /tmp/picix-assistant_1.3.0.tar.gz
+```
+
+首次启动自动就绪 Chromium（约 1-2 分钟，之后秒级）：卷内缓存 → 种子包 `/tmp/cb.tar.gz` → 在线下载（GitHub Releases 直下免费包约 217MB，无需 license；下载代理仅传给下载子进程，不泄漏至应用进程）。数据在 `./data`，升级仅换镜像 tag。
+镜像约 0.67GB（Chromium 已移到持久卷，不再打进镜像）：`frontend` 多阶段构建（node:22-alpine → python:3.12-slim）；apt 层已清 lists。仅当卷被删且无种子包时才走在线下载——默认按 GitHub → ghfast.top → ghproxy.net → gh.llkk.cc 顺序各试两轮（`CB_MIRROR_PREFIXES` 逗号分隔自定义镜像前缀，`CB_DOWNLOAD_URL` 只试单一指定地址）。
 
 ## 环境变量
 
@@ -81,16 +101,16 @@ CloakBrowser 层：
 |---|---|---|
 | `CLOAKBROWSER_CACHE_DIR` | `/opt/cloakbrowser` | 二进制缓存卷（`cloakbrowser_cache`），必挂 |
 | `CB_SEED_VERSION` | `146.0.7680.177.5`（entrypoint 内置） | 种子版本号，决定卷内 `chromium-<版本>-pro` 子目录名；升级时同步改 |
+| `CB_SEED_SHA256` | 未设 | 可选：显式指定归档 SHA256；未设则尝试拉取官方 `SHA256SUMS` 校验 |
 | `CLOAKBROWSER_BINARY_PATH` | 未设（entrypoint 运行时自动填充） | 指定后跳过全部缓存/下载解析，回滚旧版本用 |
-| `CB_DOWNLOAD_URL` | 未设（`cloakbrowser.dev`） | 指定后只试该单一下载地址；不设则走镜像链 + GitHub Releases 兜底 |
-| `PICIX_PROXY` | 未设 | **站点运行时代理**（优先于配置页；设了则 UI 修改不生效，清掉注释即回到 UI 管理）。只影响 Picix 流量，TG 不走它 |
-
+| `CB_DOWNLOAD_URL` | 未设 | 指定后只试该单一下载地址；不设则 GitHub Releases 优先、`CB_MIRROR_PREFIXES` 兜底 |
+| `PICIX_PROXY` | 未设 | **站点运行时代理**（优先于配置页；留空则回到 UI 管理）。只影响 Picix 流量，TG 不走它 |
 
 构建代理：compose `build.args` 从项目根 `.env` 读取 `HTTP_PROXY`/`HTTPS_PROXY`，仅构建期生效（pip 拉依赖），运行时不携带；不需要代理时把 `.env` 里两行清空即可。
 
 ## 版本
 
-单一来源：`backend/app/version.py` 的 `APP_VERSION`。改完重建部署，顶栏品牌旁与 `/api/status.version` 自动带出。语义化版本：MINOR=功能/界面迭代，PATCH=修复。当前 `v1.2.1`。
+单一来源：`backend/app/version.py` 的 `APP_VERSION`。改完重建部署，顶栏品牌旁与 `/api/status.version` 自动带出。语义化版本：MINOR=功能/界面迭代，PATCH=修复。当前 `v1.3.0`。
 
 ## 快速开始
 
@@ -99,9 +119,9 @@ docker compose up -d --build
 # 浏览器打开 http://localhost:8000
 ```
 
-1. 「配置」页设置代理并点「测试」（如 `http://192.168.123.1:7890`）
-2. 「配置」页 Telegram 卡片扫码连接（通知与自动重登依赖它）→「开始登录」→ 打开 `t.me` 链接 → Telegram 里发送确认 → 页面自动完成
-3. 「拉取站点数据」解析任务/片单/商品 → 选片单、按需调整解锁策略 → 保存 → 「立即执行」验证一轮
+1. 「配置」页设置代理并点「测试」（如 `http://127.0.0.1:7890`）
+2. 「配置」页填写 Bot 推送（`bot_token` + `bot_chat_id`）用于接收运行通知；如需自动确认登录，再填 `api_id`/`api_hash` 并扫码连接 Telegram →「开始登录」→ 确认后自动完成
+3. 点击「总解析」解析任务/片单/商品 → 选片单、按需调整解锁策略 → 保存 → 「立即执行」验证一轮
 
 ## 数据
 
@@ -117,22 +137,29 @@ docker compose up -d --build
 | `unlock_list_ids` | `[]` | 解锁影片来源片单（按顺序取未解锁，含订阅片单） |
 | `monthly_unlocks_per_day` | `1` | 月度任务每日额外解锁节奏（0-5，0=纯搭车） |
 | `max_unlocks_per_run` | `2` | 单次解锁上限（冲刺时封顶） |
-| `mall_enabled` | `false` | 无可用资源包时自动购买 |
+| `mall_enabled` | `false` | 本轮可用资源包次数不足解锁计划时自动购买 |
 | `mall_good_id` | `0` | 固定购买的商品 ID |
 | `proxy` | 空 | http/socks5 代理，空为直连 |
+| `tg_api_id` | `0` | Telegram API ID（自动确认登录用） |
+| `tg_api_hash` | 空 | Telegram API Hash（自动确认登录用） |
 | `tg_auto_login` | `false` | 会话失效后自动重登（会顶掉浏览器登录） |
+| `bot_token` | 空 | Telegram Bot Token（唯一推送通道） |
+| `bot_chat_id` | `0` | Telegram Bot 推送目标数字 ID |
 
 ## 验证
 
 ```bash
-# 线上终验（容器/会话/产物/DOM 20 断言/截图/三页可达）
+# 后端单元测试（标准库 unittest，纯离线不碰 data/）
+PYTHONPATH=backend .venv/Scripts/python.exe -m unittest discover -s backend/tests -v
+
+# 前端 DOM 断言（含登录态 mock）+ 双端截图（本地静态预览，产物 frontend/dist）
+.venv/Scripts/python.exe .smoke/dom_analysis.py
+
+# 线上终验（容器/会话/产物/DOM/截图/三页可达）
 wsl -u root -e sh -c "sh /mnt/d/work/project/person/picix-assistant/docker/final_ui_check.sh"
 
 # 后端终验
 wsl -u root -e sh -c "sh /mnt/d/work/project/person/picix-assistant/docker/final_check.sh"
-
-# 前端 DOM 断言 + 双端截图（本地静态预览，产物 frontend/dist）
-.venv/Scripts/python.exe .smoke/dom_analysis.py
 ```
 
 ## 本地开发
@@ -147,25 +174,27 @@ DATA_DIR=./data ../.venv/Scripts/python -m uvicorn app.main:app --port 8110
 cd frontend && npm install && npm run build   # 后端默认托管 ../frontend/dist
 ```
 
-API：`GET /api/status`、`POST /api/login/start|poll|logout`、`GET/PUT /api/config`、`GET /api/lists`、`POST /api/run`（body `{"force":true}` 越过跳过）、`GET /api/runs`、`POST /api/proxy/test`、`GET /api/mall/goods|packages|purchases`、`POST /api/mall/buy`、`POST /api/notify/test`、`GET/POST /api/tg/qr/*`。
+API：`GET /api/status`、`POST /api/login/start|poll`、`POST /api/logout`、`GET/PUT /api/config`、`GET /api/lists`、`POST /api/run`（body `{"force":true}` 越过跳过）、`GET /api/runs`、`POST /api/proxy/test`、`GET /api/mall/goods|packages|purchases`、`POST /api/mall/buy`、`POST /api/notify/test`、`GET /api/tg/status`、`POST /api/tg/logout`、`GET /api/tg/bot/chat_id`、`POST /api/tg/qr/start|password|poll|cancel`。
 
 ## 项目结构
 
 ```
-├── backend/app/            # FastAPI
-│   ├── picix/client.py     # PicixClient（签名请求，走 CloakBrowser）
-│   ├── picix/signing.py    # ECDSA P-256 请求签名（PICIX-PROOF/LOGIN-V1）
-│   ├── picix/transport.py  # CloakBrowser 单例传输层（CF 质询自动过）
-│   ├── service.py          # 五阶段流水线 + plan_unlocks + 推送
-│   ├── mall.py             # 商城分页/资源包检查/购买
-│   ├── tg.py               # Telethon：扫码连接/自动重登/发通知
-│   ├── scheduler.py        # APScheduler cron + 启动补跑
-│   ├── store.py            # SQLite（kv/config/runs/purchases）
-│   └── main.py             # REST API + 托管前端
+├── backend/
+│   ├── app/                # FastAPI
+│   │   ├── picix/client.py     # PicixClient（签名请求，走 CloakBrowser）
+│   │   ├── picix/signing.py    # ECDSA P-256 请求签名（PICIX-PROOF/LOGIN-V1）
+│   │   ├── picix/transport.py  # CloakBrowser 单例传输层（CF 质询自动过）
+│   │   ├── service.py          # 五阶段流水线 + plan_unlocks + 推送
+│   │   ├── mall.py             # 商城分页/资源包检查/购买
+│   │   ├── tg.py               # Bot 推送 + Telethon 扫码连接/自动重登
+│   │   ├── scheduler.py        # APScheduler cron + 启动补跑
+│   │   ├── store.py            # SQLite（kv/config/runs/purchases）
+│   │   └── main.py             # REST API + 托管前端
+│   └── tests/              # 离线 unittest 回归测试
 ├── frontend/src/           # Vue3（仪表盘分区式，设计令牌 style.css）
 │   └── components/         # StatusHeader/TasksCard/PackagesCard/ConsumptionCard/
 │                           # ConfigView/TelegramCard/LoginCard/HistoryView
-├── docker/                 # cloakbrowser 二进制 + 终验脚本
-├── .smoke/                 # dom_analysis.py（20 断言）+ rebuild-*.png 基准截图
+├── docker/                 # entrypoint + 部署与终验脚本
+├── .smoke/                 # dom_analysis.py（静态+登录态 mock）+ rebuild-*.png
 └── data/                   # 运行时数据（SQLite，勿删）
 ```

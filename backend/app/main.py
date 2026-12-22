@@ -1,39 +1,64 @@
 """picix-assistant FastAPI 入口。
 
 职责：REST API（状态/登录/配置/运行）+ 托管前端静态文件 + 生命周期管理
-（Store、PicixClient、Scheduler）。
+（Store、ResponseCache、PicixClient、Scheduler）。
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .mall import buy_good, paginate_goods, paginate_packages, purchase_lock
 from . import tg as tg_service
+from .cache import ResponseCache
+from .mall import buy_good, enrich_packages, list_goods_safe, paginate_goods, paginate_packages, purchase_lock
 from .picix.client import PicixClient, PicixError
+from .picix.transport import TransportUnknown, reset_transport
 from .scheduler import Scheduler
-from .service import fetch_status, poll_login, run_daily, send_notify_test, start_login
-from .store import Store
+from .service import build_status_response, fetch_status_remote, poll_login, run_daily, send_notify_test, start_login
+from .store import Store, parse_schedule
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+# 抑制 httpx/httpcore INFO 请求行日志，避免明文打印 Telegram Bot Token URL
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
 log = logging.getLogger("picix.main")
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent  # backend/
 DATA_DIR = Path(os.getenv("DATA_DIR", BACKEND_DIR / "data"))
 FRONTEND_DIST = Path(os.getenv("FRONTEND_DIST", BACKEND_DIR.parent / "frontend" / "dist"))
 PORT = int(os.getenv("PORT", "8110"))
+
+_STATUS_TTL = 60.0
+_PACKAGES_TTL = 60.0
+_GOODS_TTL = 300.0
+_LISTS_TTL = 300.0
+
+
+class _ImmutableStaticFiles(StaticFiles):
+    """Vite 带 hash 静态资源返回强缓存头，二次打开零往返。"""
+
+    async def get_response(self, path: str, scope):
+        resp = await super().get_response(path, scope)
+        if resp.status_code == 200:
+            resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return resp
 
 
 class ConfigUpdate(BaseModel):
@@ -49,32 +74,60 @@ class ConfigUpdate(BaseModel):
     tg_api_id: int | None = Field(default=None, ge=0, description="Telegram API id（my.telegram.org）")
     tg_api_hash: str | None = Field(default=None, description="Telegram API hash")
     tg_auto_login: bool | None = Field(default=None, description="登录需确认时自动经 TG 会话发送")
-    notify_target: str | None = Field(default=None, description="推送目标（仅 Bot 通道）：纯数字 chat_id")
     bot_token: str | None = Field(default=None, description="Bot 推送 token（@BotFather 创建），唯一推送通道")
     bot_chat_id: int | None = Field(default=None, description="Bot 推送目标 chat_id，0=未设置")
-
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     store = Store(DATA_DIR)
+    cache = ResponseCache()
     try:
         applied = store.apply_config_file()
         if applied:
             log.info("已从 config.json 合并配置键: %s", ", ".join(applied))
     except ValueError as e:
         log.error("config.json 未生效: %s", e)
-    scheduler = Scheduler(store, lambda trigger, force=False: run_daily(store, build_client(store), trigger, force))
+
+    async def _run_job(trigger: str, force: bool = False) -> dict[str, Any]:
+        try:
+            async with build_client(store) as client:
+                return await run_daily(store, client, trigger, force)
+        finally:
+            store.delete("status_snapshot")
+            cache.clear()
+
+    interrupted = store.mark_interrupted_runs()
+    if interrupted:
+        log.info("已标记 %d 条上次进程残留的 running 记录为 failed", interrupted)
+    if store.get_session():
+        snap = store.get("status_snapshot")
+        if isinstance(snap, dict) and snap:
+            cache.set_stale("status", snap, _STATUS_TTL)
+
+    scheduler = Scheduler(store, _run_job)
     scheduler.apply_config()
     scheduler.start()
     app.state.store = store
-    app.state.store = store
+    app.state.cache = cache
     app.state.scheduler = scheduler
     log.info("picix-assistant 启动完成 data=%s", DATA_DIR)
     catchup = asyncio.create_task(scheduler.startup_catchup())
-    yield
-    catchup.cancel()
-    scheduler.shutdown()
+    try:
+        yield
+    finally:
+        catchup.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await catchup
+        scheduler.shutdown()
+        with contextlib.suppress(Exception):
+            await cache.close()
+        with contextlib.suppress(Exception):
+            await tg_service.qr_cancel()
+        with contextlib.suppress(Exception):
+            await reset_transport()
+        with contextlib.suppress(Exception):
+            store.close()
 
 
 def resolve_proxy(store: Store) -> str:
@@ -89,45 +142,82 @@ def resolve_proxy(store: Store) -> str:
 def build_client(store: Store) -> PicixClient:
     return PicixClient(proxy=resolve_proxy(store))
 
+
+def _get_cache(app_obj: FastAPI) -> ResponseCache:
+    cache = getattr(app_obj.state, "cache", None)
+    if cache is None:
+        cache = ResponseCache()
+        app_obj.state.cache = cache
+    return cache
+
+
 app = FastAPI(title="picix-assistant", lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=512)
 
 
 # ---------- API ----------
 
 @app.get("/api/status")
-async def api_status():
+async def api_status(refresh: bool = Query(default=False)):
     store: Store = app.state.store
-    async with build_client(store) as client:
-        out = await fetch_status(store, client)
     sched: Scheduler = app.state.scheduler
-    out["next_run"] = sched.next_run_time()
     session = store.get_session()
+    if not session:
+        out = build_status_response(store, None)
+        out["next_run"] = sched.next_run_time()
+        out["schedule_time"] = store.get_config()["schedule_time"]
+        return JSONResponse(out, headers={"X-Cache": "bypass"})
+
+    cache = _get_cache(app)
+
+    async def _fetch() -> dict[str, Any]:
+        cur_session = store.get_session()
+        if not cur_session:
+            return {}
+        async with build_client(store) as client:
+            return await fetch_status_remote(store, client, cur_session)
+
+    remote, source = await cache.get_or_fetch(
+        "status",
+        _STATUS_TTL,
+        _fetch,
+        force=refresh,
+        allow_stale=True,
+        should_cache=lambda d: isinstance(d, dict) and "api_error" not in d and bool(d),
+    )
+    out = build_status_response(store, remote if isinstance(remote, dict) else None)
+    out["next_run"] = sched.next_run_time()
     out["schedule_time"] = store.get_config()["schedule_time"]
-    return out
+    return JSONResponse(out, headers={"X-Cache": source})
 
 
 @app.post("/api/login/start")
 async def api_login_start():
     store: Store = app.state.store
     async with build_client(store) as client:
-        return await start_login(store, client)
+        try:
+            return await start_login(store, client)
+        except (PicixError, TransportUnknown) as e:
+            raise HTTPException(502, str(e))
 
 
 @app.post("/api/login/poll")
 async def api_login_poll():
     store: Store = app.state.store
     async with build_client(store) as client:
-        return await poll_login(store, client)
+        result = await poll_login(store, client)
+    if result.get("status") == "confirmed":
+        store.delete("status_snapshot")
+        _get_cache(app).clear()
+    return result
 
 
 @app.post("/api/logout")
 async def api_logout():
     store: Store = app.state.store
     store.clear_session()
-    store.delete("login_pending")
+    _get_cache(app).clear()
     return {"ok": True}
-
-
 
 
 # ---------- Telegram 自动确认 ----------
@@ -136,13 +226,6 @@ async def api_logout():
 async def api_tg_status():
     return await tg_service.status(app.state.store)
 
-
-@app.get("/api/tg/peers")
-async def api_tg_peers():
-    try:
-        return await tg_service.list_peers(app.state.store)
-    except tg_service.TgError as e:
-        raise HTTPException(400, str(e))
 
 @app.post("/api/tg/qr/start")
 async def api_tg_qr_start():
@@ -182,6 +265,7 @@ async def api_tg_logout():
     except tg_service.TgError as e:
         raise HTTPException(400, str(e))
 
+
 @app.get("/api/config")
 async def api_config_get():
     return app.state.store.get_config()
@@ -190,17 +274,24 @@ async def api_config_get():
 @app.put("/api/config")
 async def api_config_put(update: ConfigUpdate):
     store: Store = app.state.store
+    prev_proxy = store.get_config().get("proxy")
     changes = update.model_dump(exclude_none=True)
+    if "schedule_time" in changes:
+        try:
+            parse_schedule(changes["schedule_time"])
+        except ValueError as e:
+            raise HTTPException(400, str(e))
     if "timezone" in changes:
         try:
-            from zoneinfo import ZoneInfo
-
             ZoneInfo(changes["timezone"])
         except Exception:
             raise HTTPException(400, f"无效时区: {changes['timezone']}")
-    store.update_config(changes)
+    updated = store.update_config(changes)
+    if "proxy" in changes and changes["proxy"] != prev_proxy:
+        store.delete("status_snapshot")
+        _get_cache(app).clear()
     app.state.scheduler.apply_config()
-    return store.get_config()
+    return updated
 
 
 class ProxyTestRequest(BaseModel):
@@ -218,19 +309,18 @@ async def api_proxy_test(req: ProxyTestRequest | None = None):
 
 
 @app.get("/api/lists")
-async def api_lists():
-    """配置页选片单用：拉取用户片单列表。"""
+async def api_lists(refresh: bool = Query(default=False)):
+    """配置页选片单用：并发拉取用户片单与订阅片单，带 SWR 缓存。"""
     store: Store = app.state.store
-    session = store.get_session()
-    if not session:
-        raise HTTPException(401, "未登录")
-    async with build_client(store) as client:
-        try:
-            mine = await client.list_my_movie_lists(session)
-            subs = await client.list_movie_list_subscriptions(session)
-        except PicixError as e:
-            raise HTTPException(502, str(e))
-        # 订阅片单条目键是 listId，归一化为 id 供前端统一使用
+    session = _require_session(store)
+    cache = _get_cache(app)
+
+    async def _fetch() -> dict[str, Any]:
+        async with build_client(store) as client:
+            mine, subs = await asyncio.gather(
+                client.list_my_movie_lists(session),
+                client.list_movie_list_subscriptions(session),
+            )
         sub_items = subs.get("items") if isinstance(subs, dict) else None
         normalized = [
             {**it, "id": it.get("listId", it.get("id")), "subscribed": True}
@@ -241,6 +331,12 @@ async def api_lists():
         out["subscriptions"] = normalized
         return out
 
+    try:
+        data, source = await cache.get_or_fetch("lists", _LISTS_TTL, _fetch, force=refresh, allow_stale=True)
+        return JSONResponse(data, headers={"X-Cache": source})
+    except (PicixError, TransportUnknown) as e:
+        raise HTTPException(502, str(e))
+
 
 class RunRequest(BaseModel):
     force: bool = Field(default=False, description="强制完整执行（跳过 skipped 判定，仍推送结果）")
@@ -250,7 +346,10 @@ class RunRequest(BaseModel):
 async def api_run(req: RunRequest | None = None):
     sched: Scheduler = app.state.scheduler
     try:
-        return await sched.run_manual(force=bool(req.force) if req else False)
+        result = await sched.run_manual(force=bool(req.force) if req else False)
+        app.state.store.delete("status_snapshot")
+        _get_cache(app).clear()
+        return result
     except RuntimeError as e:
         raise HTTPException(409, str(e))
 
@@ -273,9 +372,10 @@ async def api_notify_test():
     except tg_service.TgError as e:
         raise HTTPException(400, str(e))
 
+
 @app.get("/api/runs")
-async def api_runs(limit: int = 20):
-    return app.state.store.list_runs(limit=min(limit, 100))
+async def api_runs(limit: int = Query(default=20, ge=1, le=100)):
+    return app.state.store.list_runs(limit=limit)
 
 
 # ---------- 商城 ----------
@@ -288,29 +388,43 @@ def _require_session(store: Store) -> dict[str, Any]:
 
 
 @app.get("/api/mall/goods")
-async def api_mall_goods():
+async def api_mall_goods(refresh: bool = Query(default=False)):
     store: Store = app.state.store
     session = _require_session(store)
-    async with build_client(store) as client:
-        try:
+    cache = _get_cache(app)
+
+    async def _fetch() -> dict[str, Any]:
+        async with build_client(store) as client:
             return {"items": await paginate_goods(client, session)}
-        except PicixError as e:
-            raise HTTPException(502, str(e))
+
+    try:
+        data, source = await cache.get_or_fetch("mall:goods", _GOODS_TTL, _fetch, force=refresh, allow_stale=True)
+        return JSONResponse(data, headers={"X-Cache": source})
+    except (PicixError, TransportUnknown) as e:
+        raise HTTPException(502, str(e))
 
 
 @app.get("/api/mall/packages")
-async def api_mall_packages():
-    """资源包卡片：我的资源包 + 流量汇总。"""
+async def api_mall_packages(refresh: bool = Query(default=False)):
+    """资源包卡片：我的资源包（按商品目录补齐名称）+ 流量汇总（SWR 缓存）。"""
     store: Store = app.state.store
     session = _require_session(store)
-    async with build_client(store) as client:
-        try:
-            packages, traffic = await asyncio.gather(
-                paginate_packages(client, session), client.traffic_summary(session)
+    cache = _get_cache(app)
+
+    async def _fetch() -> dict[str, Any]:
+        async with build_client(store) as client:
+            packages, traffic, goods = await asyncio.gather(
+                paginate_packages(client, session),
+                client.traffic_summary(session),
+                list_goods_safe(client, session),
             )
-            return {"items": packages, "traffic": traffic}
-        except PicixError as e:
-            raise HTTPException(502, str(e))
+            return {"items": enrich_packages(packages, goods), "traffic": traffic}
+
+    try:
+        data, source = await cache.get_or_fetch("mall:packages", _PACKAGES_TTL, _fetch, force=refresh, allow_stale=True)
+        return JSONResponse(data, headers={"X-Cache": source})
+    except (PicixError, TransportUnknown) as e:
+        raise HTTPException(502, str(e))
 
 
 class BuyRequest(BaseModel):
@@ -321,27 +435,29 @@ class BuyRequest(BaseModel):
 async def api_mall_buy(req: BuyRequest):
     store: Store = app.state.store
     session = _require_session(store)
-    session = _require_session(store)
     async with purchase_lock:
         async with build_client(store) as client:
             purchase = await buy_good(store, client, session, req.good_id)
+    store.delete("status_snapshot")
+    _get_cache(app).invalidate("mall:packages", "status")
     return purchase
 
 
 @app.get("/api/mall/purchases")
-async def api_mall_purchases(limit: int = 20):
-    return app.state.store.list_purchases(limit=min(limit, 100))
-
-
+async def api_mall_purchases(limit: int = Query(default=20, ge=1, le=100)):
+    return app.state.store.list_purchases(limit=limit)
 
 
 # ---------- 前端静态托管 ----------
 
 if FRONTEND_DIST.is_dir():
-    app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="assets")
+    if (FRONTEND_DIST / "assets").is_dir():
+        app.mount("/assets", _ImmutableStaticFiles(directory=FRONTEND_DIST / "assets"), name="assets")
 
     @app.get("/{path:path}")
     async def spa(path: str):
+        if path == "api" or path.startswith("api/"):
+            raise HTTPException(404, "Not Found")
         candidate = FRONTEND_DIST / path
         if path and candidate.is_file() and FRONTEND_DIST.resolve() in candidate.resolve().parents:
             return FileResponse(candidate)

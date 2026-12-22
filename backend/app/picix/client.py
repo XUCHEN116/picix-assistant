@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlencode
 
 import httpx
@@ -33,10 +33,11 @@ from .signing import (
     load_private_key_pem,
     new_private_key,
     new_proof_key_id,
-    proof_public_key_b64,
     private_key_pem,
+    proof_public_key_b64,
     sign_request,
 )
+
 log = logging.getLogger("picix.client")
 
 
@@ -70,17 +71,8 @@ class PicixClient:
     """
 
     def __init__(self, proxy: str = "", timeout: float = 30.0):
-        self._proxy = proxy or ""
-        self._http = httpx.AsyncClient(
-            base_url=BASE_URL,
-            timeout=timeout,
-            proxy=proxy or None,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) picix-assistant/1.0",
-                "Accept": "application/json, text/plain, */*",
-            },
-            follow_redirects=False,
-        )
+        self._proxy = (proxy or "").strip()
+        self._timeout = timeout
 
     async def __aenter__(self) -> "PicixClient":
         return self
@@ -89,19 +81,30 @@ class PicixClient:
         await self.aclose()
 
     async def aclose(self) -> None:
-        await self._http.aclose()
+        return None
 
     async def ping(self) -> dict[str, Any]:
         """连通性测试：GET 站点首页（无需鉴权），返回状态码与耗时。"""
         t0 = time.monotonic()
         try:
-            resp = await self._http.get("/")
+            async with httpx.AsyncClient(
+                base_url=BASE_URL,
+                timeout=self._timeout,
+                proxy=self._proxy or None,
+                trust_env=False,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) picix-assistant/1.0",
+                    "Accept": "application/json, text/plain, */*",
+                },
+                follow_redirects=False,
+            ) as http:
+                resp = await http.get("/")
             return {
                 "ok": True,
                 "status_code": resp.status_code,
                 "elapsed_ms": round((time.monotonic() - t0) * 1000),
             }
-        except httpx.HTTPError as e:
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as e:
             return {
                 "ok": False,
                 "error": f"{type(e).__name__}: {e}",
@@ -113,7 +116,7 @@ class PicixClient:
         self,
         method: str,
         url: str,
-        headers: dict[str, str],
+        headers: dict[str, str] | Callable[[], dict[str, str]],
         body: str,
         timeout: float | None = None,
     ) -> Any:
@@ -121,25 +124,41 @@ class PicixClient:
 
         站点 API 被 Cloudflare 按 TLS/HTTP2 指纹强制质询，纯 HTTP 客户端
         （httpx/curl_cffi）一律 403；只有真实浏览器导航后的页面上下文放行。
-        timeout 参数保留兼容（浏览器 fetch 自身无超时）。
         """
-        from .transport import get_transport
+        from .transport import TransportUnknown, get_transport
 
+        timeout_ms = int(timeout * 1000) if timeout is not None else 45000
         status, text = await get_transport(self._proxy).fetch(
-            method, f"{BASE_URL}{url}", headers, body or None
+            method,
+            f"{BASE_URL}{url}",
+            headers,
+            body or None,
+            proxy=self._proxy,
+            timeout_ms=timeout_ms,
         )
-        try:
-            payload = json.loads(text)
-        except ValueError:
-            payload = {"raw": text[:500]}
-        if status >= 300:
+        if status == 0:
+            raise TransportUnknown(f"transport status 0: {text[:200]}")
+        if not text or not text.strip():
+            payload: Any = {}
+            is_json = True
+        else:
+            try:
+                payload = json.loads(text)
+                is_json = True
+            except ValueError:
+                payload = {"raw": text[:500]}
+                is_json = False
+        if not (200 <= status < 300):
             raise PicixError(status, payload, url)
+        if not is_json:
+            raise TransportUnknown(f"非预期非 JSON 响应 (HTTP {status}): {text[:200]}")
         # 站点信封 {success, code, msg, data}：业务失败抛错，成功解包 data
         if isinstance(payload, dict) and "success" in payload:
             if payload.get("success") is not True:
                 raise PicixError(status, payload, url)
             return payload.get("data")
         return payload
+
     async def _request(
         self,
         method: str,
@@ -148,6 +167,7 @@ class PicixClient:
         params: dict[str, Any] | None = None,
         json_body: Any = None,
         session: dict[str, Any] | None = None,
+        login_auth: tuple[str, str] | None = None,
         timeout: float | None = None,
     ) -> Any:
         """path 为含 API_PREFIX 的路径；签名 target 去掉 /api 前缀。"""
@@ -155,7 +175,7 @@ class PicixClient:
         if params:
             query = urlencode(params)
         url = f"{path}?{query}" if query else path
-        request_target = path.replace("/api", "", 1) + (f"?{query}" if query else "")
+        request_target = path.removeprefix("/api") + (f"?{query}" if query else "")
 
         body = ""
         base_headers: dict[str, str] = {}
@@ -164,20 +184,27 @@ class PicixClient:
             base_headers["Content-Type"] = "application/json"
 
         private_key = None
+        sign_kind = None
+        credential = None
         if session:
             private_key = load_private_key_pem(session["priv_pem"])
             # 站点前端 zE(e,'Authorization', n.token) 只写 token 原文，无 Bearer 前缀；
             # repo bundle 全文搜索 "Bearer"/"bearer" 均为 0 次命中（已用 CloakBrowser 核实）。
-            # 之前这里加 Bearer 前缀导致服务端签名/鉴权校验不通过，会话请求全部 401。
             base_headers["Authorization"] = session["token"]
+            sign_kind = "session"
+            credential = session["token"]
+        elif login_auth:
+            credential, priv_pem = login_auth
+            private_key = load_private_key_pem(priv_pem)
+            sign_kind = "login"
 
         def _sign() -> dict[str, str]:
             h = dict(base_headers)
-            if session:
+            if sign_kind and private_key is not None and credential is not None:
                 h.update(
                     sign_request(
-                        kind="session",
-                        credential=session["token"],
+                        kind=sign_kind,
+                        credential=credential,
                         method=method,
                         request_target=request_target,
                         body=body,
@@ -192,7 +219,7 @@ class PicixClient:
         last_err: PicixError | None = None
         for attempt in range(2):
             try:
-                return await self._send(method, url, _sign(), body, timeout)
+                return await self._send(method, url, _sign, body, timeout)
             except PicixError as e:
                 last_err = e
                 if (
@@ -203,7 +230,9 @@ class PicixClient:
                     log.warning("proof 过期，重签重试: %s", url)
                     continue
                 raise
+        assert last_err is not None
         raise last_err
+
     # ---- 登录 ----
     async def get_login_code(self) -> dict[str, Any]:
         """生成登录密钥对 → 换取 login code。
@@ -230,19 +259,11 @@ class PicixClient:
 
     async def check_login_code(self, code: str, priv_pem: str) -> dict[str, Any]:
         """轮询登录结果；未确认时响应无 token。签名 kind=login, credential=code。"""
-        private_key = load_private_key_pem(priv_pem)
-        body = compact_json({"code": code})
-        headers = sign_request(
-            kind="login",
-            credential=code,
-            method="POST",
-            request_target=f"{API_PREFIX}/Users/checkLoginCode".replace("/api", "", 1),
-            body=body,
-            private_key=private_key,
-        )
-        headers["Content-Type"] = "application/json"
-        return await self._send(
-            "POST", f"{API_PREFIX}/Users/checkLoginCode", headers, body
+        return await self._request(
+            "POST",
+            f"{API_PREFIX}/Users/checkLoginCode",
+            json_body={"code": code},
+            login_auth=(code, priv_pem),
         )
 
     # ---- 会话态 API ----

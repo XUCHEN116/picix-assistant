@@ -3,16 +3,17 @@ services:
     build:
       context: .
       args:
-        HTTP_PROXY: ${HTTP_PROXY}
-        HTTPS_PROXY: ${HTTPS_PROXY}
-    image: ${PICIX_IMAGE:-picix-assistant:latest}   # 远程部署: PICIX_IMAGE=ghcr.io/wuyaos/picix-assistant:1.0.0 docker compose up -d --no-build
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+    image: ${PICIX_IMAGE:-picix-assistant:latest}   # 远程部署: PICIX_IMAGE=ghcr.io/wuyaos/picix-assistant:1.3.0 docker compose up -d --no-build
     container_name: picix-assistant
+    init: true
     ports:
       - "8000:8000"        # 宿主:容器；改启动端口时右侧需与 environment.PORT 一致
     environment:
       - TZ=Asia/Shanghai
       - PORT=8000          # 启动端口（uvicorn 监听），改它要同步 ports 右侧
-      - PICIX_PROXY=http://192.168.123.1:7890   # 站点代理（优先于配置页；清空注释即回到 UI 管理）
+      - PICIX_PROXY=${PICIX_PROXY:-}   # 站点代理（可选，优先于配置页；留空则由配置页管理）
     volumes:
       - ./data:/data
       - cloakbrowser_cache:/opt/cloakbrowser
