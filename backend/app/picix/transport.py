@@ -70,6 +70,55 @@ def _mask_proxy(proxy: str | None) -> str:
     return proxy
 
 
+def _cookie_matches_host(cookie: dict[str, Any], host: str) -> bool:
+    """判断 cookie 的 domain 是否归属目标主机（排除 .cloudflare.com 等第三方域）。"""
+    domain = str(cookie.get("domain") or "").strip().lower().lstrip(".")
+    if not domain:
+        return True
+    target = host.lower()
+    return target == domain or target.endswith("." + domain)
+
+
+def _has_target_cf_clearance(cookies: list[dict[str, Any]], base_url: str = BASE_URL) -> bool:
+    """仅认目标站点作用域下的 cf_clearance（不认 .cloudflare.com 或 cf_chl_* 临时 cookie）。"""
+    host = (urlparse(base_url).hostname or "").lower()
+    return any(
+        c.get("name") == "cf_clearance" and _cookie_matches_host(c, host)
+        for c in cookies
+    )
+
+
+_NO_TITLE_ATTR = object()
+
+
+def _is_cf_challenge_title(title: str | None) -> bool:
+    """页面标题是否仍停留在 Cloudflare 质询页或跳转过渡态（空标题 / Loading）。"""
+    if title is None:
+        return True
+    stripped = title.strip()
+    if not stripped:
+        return True
+    low = stripped.lower()
+    return "just a moment" in low or "attention required" in low or low.startswith("loading ")
+
+
+async def _safe_page_title(page: Any) -> Any:
+    """读取页面标题；页面导航切换中（context destroyed）返回 None 表示尚未稳定。
+
+    若页面对象本身无 title() 方法（单元测试桩），返回 _NO_TITLE_ATTR 以跳过标题检查。
+    """
+    title_fn = getattr(page, "title", None)
+    if not callable(title_fn):
+        return _NO_TITLE_ATTR
+    try:
+        res = title_fn()
+        if asyncio.iscoroutine(res):
+            res = await res
+        return str(res or "")
+    except Exception:  # noqa: BLE001 — 质询回跳瞬间的导航竞争
+        return None
+
+
 class _RWLock:
     """写者优先的轻量 asyncio 读写锁。"""
 
@@ -179,20 +228,43 @@ class BrowserTransport:
                 BASE_URL,
                 resp.status if resp else "n/a",
             )
-            # 自适应轮询 cf_clearance：前 5s 每 0.25s 探测一次，之后每秒一次（总预算 60s）
+            # 自适应轮询目标站点 cf_clearance，并等待页面离开 CF 质询页（前 5s 每 0.25s，之后每秒，总预算 60s）
             elapsed = 0.0
+            last_has_clearance = False
+            last_title: str | None = ""
             for i in range(75):
-                cookies = await page.context.cookies()
-                if any(c["name"].startswith("cf") for c in cookies):
+                try:
+                    cookies = await page.context.cookies([BASE_URL])
+                except TypeError:
+                    cookies = await page.context.cookies()
+                last_has_clearance = _has_target_cf_clearance(cookies, BASE_URL)
+                title_val = await _safe_page_title(page)
+                title_ready = (title_val is _NO_TITLE_ATTR) or (not _is_cf_challenge_title(title_val))
+                last_title = "" if title_val is _NO_TITLE_ATTR else title_val
+                if last_has_clearance and title_ready:
                     log.info("CF clearance 就绪（约 %.1fs）", elapsed)
                     break
                 step = 0.25 if i < 20 else 1.0
                 await asyncio.sleep(step)
                 elapsed += step
             else:
-                log.warning("60s 内未取得 CF clearance cookie，继续尝试")
+                log.warning(
+                    "60s 内未完成 CF 质询（has_clearance=%s title=%r），继续尝试",
+                    last_has_clearance,
+                    last_title,
+                )
             stable = BASE_URL.rstrip("/") + "/favicon.ico"
-            resp2 = await page.goto(stable, wait_until="load", timeout=30000)
+            resp2 = None
+            for attempt in range(2):
+                try:
+                    resp2 = await page.goto(stable, wait_until="load", timeout=30000)
+                    break
+                except Exception as e:  # noqa: BLE001 — SPA/CF 尾随重定向抢占导航时短等重试一次
+                    if attempt == 0 and "interrupted by another navigation" in str(e).lower():
+                        log.info("稳定页导航被页面重定向打断，短暂等待后重试: %s", e)
+                        await asyncio.sleep(0.5)
+                        continue
+                    raise
             log.info("传输层稳定页 %s(%s)", stable, resp2.status if resp2 else "n/a")
         except BaseException:
             with contextlib.suppress(Exception):

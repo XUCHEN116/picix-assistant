@@ -144,15 +144,39 @@ def _clear_relogin_pending(store: Store, code: str | None) -> None:
         store.delete("login_pending")
 
 
-async def auto_relogin(store: Store, client: PicixClient) -> bool:
-    """401 后自动恢复：取登录码 → TG 发确认 → 轮询（最多 90s）。
+def _truncate_reason(text: str, limit: int = 120) -> str:
+    clean = " ".join(str(text or "").split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: limit - 1] + "…"
+
+
+def _fmt_relogin_error(e: Exception) -> str:
+    """将自动重登异常格式化为可展示给用户的简短中文原因。"""
+    if isinstance(e, TgError):
+        return f"TG 自动确认失败：{_truncate_reason(str(e))}"
+    if isinstance(e, PicixError):
+        raw = ""
+        if isinstance(e.payload, dict):
+            raw = str(e.payload.get("raw") or "")
+        low = raw.lower()
+        if e.status == 403 and ("just a moment" in low or "cloudflare" in low or not e.code):
+            return "取登录码被 Cloudflare 拦截（HTTP 403，请检查代理节点）"
+        return f"取登录码失败：{_truncate_reason(str(e))}"
+    if isinstance(e, TransportUnknown):
+        return f"取登录码传输异常：{_truncate_reason(str(e))}"
+    return _truncate_reason(str(e))
+
+
+async def _auto_relogin_with_reason(store: Store, client: PicixClient) -> tuple[bool, str]:
+    """401 后自动恢复：取登录码 → TG 发确认 → 轮询（最多 90s）。返回 (是否成功, 失败原因)。
 
     用户手动登录进行中（pending 新鲜且非本次自动产生）时不覆盖，
     避免顶掉用户正在确认的链接；发送成功即置 tg_sent，防止
     _tg_autosend 在轮询中重复发送同一条确认。
     """
     if not store.get_config().get("tg_auto_login"):
-        return False
+        return False, "未开启 TG 自动重登"
     existing = store.get_login_pending()
     if (
         existing
@@ -160,7 +184,7 @@ async def auto_relogin(store: Store, client: PicixClient) -> bool:
         and time.time() - existing.get("issued_at", 0) <= CODE_TTL_SECONDS
     ):
         log.info("检测到用户手动登录进行中，跳过自动重登")
-        return False
+        return False, "检测到手动登录进行中，已跳过自动重登"
     relogin_code: str | None = None
     try:
         try:
@@ -178,20 +202,34 @@ async def auto_relogin(store: Store, client: PicixClient) -> bool:
                     store.save_login_pending(pending)
         except (TgError, PicixError, TransportUnknown) as e:
             _clear_relogin_pending(store, relogin_code)
-            log.warning("自动重新登录失败: %s", e)
-            return False
+            reason = _fmt_relogin_error(e)
+            log.warning("自动重新登录失败: %s（%s）", e, reason)
+            return False, reason
+        last_poll_err = ""
         for _ in range(30):
             await asyncio.sleep(3)
             r = await poll_login(store, client)
             if r.get("status") == "confirmed":
-                return True
-            if r.get("status") in ("expired", "none"):
-                return False
+                return True, ""
+            if r.get("status") == "expired":
+                return False, "登录码已过期"
+            if r.get("status") == "none":
+                return False, "登录状态已重置"
+            if r.get("error"):
+                last_poll_err = str(r["error"])
         _clear_relogin_pending(store, relogin_code)
-        return False
+        if last_poll_err:
+            return False, f"等待登录确认超时（{_truncate_reason(last_poll_err, 80)}）"
+        return False, "已发 TG 确认，但 90s 内未收到站点确认"
     except asyncio.CancelledError:
         _clear_relogin_pending(store, relogin_code)
         raise
+
+
+async def auto_relogin(store: Store, client: PicixClient) -> bool:
+    """401 后自动恢复薄封装（兼容旧调用方）。"""
+    ok, _ = await _auto_relogin_with_reason(store, client)
+    return ok
 
 
 # ---------- 任务周期与解锁计划（）----------
@@ -337,7 +375,7 @@ async def _push(store: Store, text: str, parse_mode: str | None = None) -> bool:
         return False
 
 
-async def _notify_session_invalid(store: Store, recovered: bool) -> None:
+async def _notify_session_invalid(store: Store, recovered: bool, reason: str = "") -> None:
     """会话失效提醒：区分恢复成功/失败，各每自然日最多 1 条（claim_kv 原子占位）。"""
     suffix = "ok" if recovered else "fail"
     key = f"notify:session:{_local_date(store)}:{suffix}"
@@ -345,6 +383,10 @@ async def _notify_session_invalid(store: Store, recovered: bool) -> None:
         return
     if recovered:
         text = "Picix 会话已自动恢复，流水线继续。"
+    elif reason == "未开启 TG 自动重登":
+        text = "Picix 会话失效（未开启自动重登），请到面板重新登录；开启自动重登可自动恢复。"
+    elif reason:
+        text = f"Picix 会话失效且自动恢复失败：{reason}。请到面板重新登录。"
     else:
         text = "Picix 会话失效且自动恢复失败，请到面板重新登录（开启自动重登可自动恢复）。"
     await _push(store, text)
@@ -584,13 +626,14 @@ async def _handle_auth_failure(store: Store, client: PicixClient, detail: dict[s
     store.put("session_invalid", time.time())
     auth_err = "会话失效（401）"
     detail["errors"].append(auth_err)
-    recovered = await auto_relogin(store, client)
+    recovered, reason = await _auto_relogin_with_reason(store, client)
     if recovered:
         detail["errors"].remove(auth_err)
         detail["steps"].append("TG 自动重新登录成功")
     else:
-        detail["errors"][-1] = f"{auth_err}；自动恢复失败，请手动登录"
-    await _notify_session_invalid(store, recovered)
+        suffix = f"（{reason}）" if reason else ""
+        detail["errors"][-1] = f"{auth_err}；自动恢复失败{suffix}，请手动登录"
+    await _notify_session_invalid(store, recovered, reason=reason)
     return recovered
 
 

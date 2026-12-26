@@ -218,7 +218,7 @@ def main():
                 r,
                 {
                     "logged_in": True,
-                    "version": "1.3.0",
+                    "version": "1.3.1",
                     "logged_at": now_sec - 3600,
                     "session_invalid": True,
                     "api_error": "[401] SESSION_EXPIRED 会话已失效，请重新登录",

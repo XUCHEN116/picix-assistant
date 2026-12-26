@@ -357,6 +357,94 @@ class TransportAndTgTests(unittest.TestCase):
         self.assertEqual(final_status, "authorized")
         self.assertEqual(order, ["disconnect", "status_during_disconnect=waiting"])
 
+    def test_ensure_locked_ignores_third_party_cf_cookie_and_challenge_title(self) -> None:
+        bt = BrowserTransport()
+        page = FakePage()
+        cookie_seq = [
+            [{"name": "cf_clearance", "domain": ".cloudflare.com"}],
+            [{"name": "cf_chl_rc_ni", "domain": "jav.picix.us"}],
+            [{"name": "cf_clearance", "domain": ".picix.us"}],
+            [{"name": "cf_clearance", "domain": ".picix.us"}],
+            [{"name": "cf_clearance", "domain": ".picix.us"}],
+            [{"name": "cf_clearance", "domain": ".picix.us"}],
+            [{"name": "cf_clearance", "domain": ".picix.us"}],
+        ]
+        title_seq = [
+            "Just a moment...",
+            "Just a moment...",
+            "Just a moment...",
+            "",
+            "Loading https://jav.picix.us/Users/Login?uri=/Dashs",
+            RuntimeError("Execution context was destroyed"),
+            "用户登录 · Picix Jav",
+        ]
+        cookie_calls = 0
+
+        async def _cookies(*_args, **_kwargs):
+            nonlocal cookie_calls
+            idx = min(cookie_calls, len(cookie_seq) - 1)
+            cookie_calls += 1
+            return cookie_seq[idx]
+
+        async def _title():
+            item = title_seq.pop(0) if title_seq else "用户登录 · Picix Jav"
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        goto_urls: list[str] = []
+
+        async def _goto(url, wait_until="load", timeout=30000):
+            goto_urls.append(url)
+            return MagicMock(status=200)
+
+        page.context.cookies = _cookies
+        page.title = _title
+        page.goto = _goto
+        fake_mod = types.SimpleNamespace(launch_async=AsyncMock(return_value=FakeBrowser(page)))
+
+        async def _noop_sleep(_s):
+            return None
+
+        with (
+            patch.dict(sys.modules, {"cloakbrowser": fake_mod}),
+            patch("app.picix.transport.asyncio.sleep", side_effect=_noop_sleep),
+        ):
+            got = asyncio.run(bt._ensure_locked())
+        self.assertIs(got, page)
+        self.assertEqual(cookie_calls, 7)
+        self.assertTrue(goto_urls[-1].endswith("/favicon.ico"))
+
+    def test_ensure_locked_retries_stable_goto_on_navigation_interruption(self) -> None:
+        bt = BrowserTransport()
+        page = FakePage()
+        stable_attempts = 0
+
+        async def _goto(url, wait_until="load", timeout=30000):
+            nonlocal stable_attempts
+            if url.endswith("/favicon.ico"):
+                stable_attempts += 1
+                if stable_attempts == 1:
+                    raise RuntimeError(
+                        'Page.goto: Navigation to "https://jav.picix.us/favicon.ico" '
+                        'is interrupted by another navigation to "https://jav.picix.us/Users/Login"'
+                    )
+            return MagicMock(status=200)
+
+        page.goto = _goto
+        fake_mod = types.SimpleNamespace(launch_async=AsyncMock(return_value=FakeBrowser(page)))
+
+        async def _noop_sleep(_s):
+            return None
+
+        with (
+            patch.dict(sys.modules, {"cloakbrowser": fake_mod}),
+            patch("app.picix.transport.asyncio.sleep", side_effect=_noop_sleep),
+        ):
+            got = asyncio.run(bt._ensure_locked())
+        self.assertIs(got, page)
+        self.assertEqual(stable_attempts, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -374,6 +374,60 @@ class PipelineAndMallTests(unittest.TestCase):
         purchases = self.store.list_purchases(limit=1)
         self.assertEqual(purchases[0]["status"], "unknown")
 
+    def test_handle_auth_failure_propagates_specific_reason_to_errors_and_notify(self) -> None:
+        # 场景 A：getLoginCode 被 Cloudflare 403 拦截
+        self.store.update_config({"tg_auto_login": True})
+        client = FakeClient()
+        client.get_login_code = AsyncMock(
+            side_effect=PicixError(
+                403,
+                {"raw": "<html><title>Just a moment...</title></html>"},
+                "/api/adult/Users/getLoginCode",
+            )
+        )
+        pushed: list[str] = []
+
+        async def _fake_push(store, text, parse_mode=None):
+            pushed.append(text)
+            return True
+
+        detail_a: dict = {"steps": [], "errors": []}
+        with patch.object(service, "_push", side_effect=_fake_push):
+            ok_a = asyncio.run(service._handle_auth_failure(self.store, client, detail_a))
+        self.assertFalse(ok_a)
+        self.assertIn("Cloudflare 拦截", detail_a["errors"][-1])
+        self.assertIn("HTTP 403", detail_a["errors"][-1])
+        self.assertTrue(pushed and "Cloudflare 拦截" in pushed[-1])
+
+        # 场景 B：TG 自动确认失败（清理当日去重键以便再次验证推送）
+        self.store.delete(f"notify:session:{service._local_date(self.store)}:fail")
+        client.get_login_code = AsyncMock(return_value={"code": "relog2", "priv_pem": "pem"})
+        detail_b: dict = {"steps": [], "errors": []}
+        with (
+            patch.object(
+                service,
+                "send_login_confirm",
+                new=AsyncMock(side_effect=service.TgError("Telegram 会话已失效，请重新扫码连接")),
+            ),
+            patch.object(service, "_push", side_effect=_fake_push),
+        ):
+            ok_b = asyncio.run(service._handle_auth_failure(self.store, client, detail_b))
+        self.assertFalse(ok_b)
+        self.assertIsNone(self.store.get_login_pending())
+        self.assertIn("TG 自动确认失败", detail_b["errors"][-1])
+        self.assertIn("Telegram 会话已失效", detail_b["errors"][-1])
+        self.assertIn("Telegram 会话已失效", pushed[-1])
+
+        # 场景 C：未开启 TG 自动重登
+        self.store.delete(f"notify:session:{service._local_date(self.store)}:fail")
+        self.store.update_config({"tg_auto_login": False})
+        detail_c: dict = {"steps": [], "errors": []}
+        with patch.object(service, "_push", side_effect=_fake_push):
+            ok_c = asyncio.run(service._handle_auth_failure(self.store, client, detail_c))
+        self.assertFalse(ok_c)
+        self.assertIn("未开启 TG 自动重登", detail_c["errors"][-1])
+        self.assertIn("未开启自动重登", pushed[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

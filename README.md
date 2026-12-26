@@ -54,8 +54,8 @@ wsl -u root -e sh -c "sh /mnt/d/work/project/person/picix-assistant/docker/deplo
 ```bash
 # compose 已参数化镜像名：
 echo "$GITHUB_PAT" | docker login ghcr.io -u wuyaos --password-stdin   # 私有包需要；包转公开可跳过
-docker pull ghcr.io/wuyaos/picix-assistant:1.3.0
-PICIX_IMAGE=ghcr.io/wuyaos/picix-assistant:1.3.0 docker compose up -d --no-build
+docker pull ghcr.io/wuyaos/picix-assistant:1.3.1
+PICIX_IMAGE=ghcr.io/wuyaos/picix-assistant:1.3.1 docker compose up -d --no-build
 ```
 
 ### iStoreOS / 国内弱网离线镜像更新
@@ -64,19 +64,19 @@ PICIX_IMAGE=ghcr.io/wuyaos/picix-assistant:1.3.0 docker compose up -d --no-build
 
 ```bash
 # 1. 本机 WSL 拉取并打包
-docker pull ghcr.io/wuyaos/picix-assistant:1.3.0
-docker save ghcr.io/wuyaos/picix-assistant:1.3.0 | gzip > /tmp/picix-assistant_1.3.0.tar.gz
-sha256sum /tmp/picix-assistant_1.3.0.tar.gz
+docker pull ghcr.io/wuyaos/picix-assistant:1.3.1
+docker save ghcr.io/wuyaos/picix-assistant:1.3.1 | gzip > /tmp/picix-assistant_1.3.1.tar.gz
+sha256sum /tmp/picix-assistant_1.3.1.tar.gz
 
 # 2. 上传到目标机（如 /tmp/），核对两端 sha256 一致后载入并打上 compose 引用的标签
-sha256sum /tmp/picix-assistant_1.3.0.tar.gz
-docker load -i /tmp/picix-assistant_1.3.0.tar.gz
-docker tag ghcr.io/wuyaos/picix-assistant:1.3.0 <compose 引用的镜像名:标签>
+sha256sum /tmp/picix-assistant_1.3.1.tar.gz
+docker load -i /tmp/picix-assistant_1.3.1.tar.gz
+docker tag ghcr.io/wuyaos/picix-assistant:1.3.1 <compose 引用的镜像名:标签>
 
 # 3. 仅重建容器并验证，最后清理 /tmp 临时包
 docker compose up -d --no-build
 curl -sS http://localhost:<端口>/api/status | head -c 300
-rm -f /tmp/picix-assistant_1.3.0.tar.gz
+rm -f /tmp/picix-assistant_1.3.1.tar.gz
 ```
 
 首次启动自动就绪 Chromium（约 1-2 分钟，之后秒级）：卷内缓存 → 种子包 `/tmp/cb.tar.gz` → 在线下载（GitHub Releases 直下免费包约 217MB，无需 license；下载代理仅传给下载子进程，不泄漏至应用进程）。数据在 `./data`，升级仅换镜像 tag。
@@ -110,7 +110,7 @@ CloakBrowser 层：
 
 ## 版本
 
-单一来源：`backend/app/version.py` 的 `APP_VERSION`。改完重建部署，顶栏品牌旁与 `/api/status.version` 自动带出。语义化版本：MINOR=功能/界面迭代，PATCH=修复。当前 `v1.3.0`。
+单一来源：`backend/app/version.py` 的 `APP_VERSION`。改完重建部署，顶栏品牌旁与 `/api/status.version` 自动带出。语义化版本：MINOR=功能/界面迭代，PATCH=修复。当前 `v1.3.1`。
 
 ## 快速开始
 
